@@ -113,12 +113,54 @@ fn find_repo_jar(repo_root: &Path) -> Option<PathBuf> {
     candidates.into_iter().next().map(|(_, p)| p)
 }
 
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
 pub(super) fn discover_launch_layout() -> Result<LaunchLayout, String> {
     let exe_dir = std::env::current_exe()
         .map_err(|e| format!("无法获取当前可执行文件路径: {e}"))?
         .parent()
         .ok_or_else(|| "无法解析程序所在目录".to_string())?
         .to_path_buf();
+
+    // 0. macOS .app 包：<ZeQi.app>/Contents/Resources/app/zeqi.jar，数据放用户目录
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(contents_dir) = exe_dir.parent() {
+            let resources = contents_dir.join("Resources");
+            let bundle_jar = resources.join("app").join("zeqi.jar");
+            if bundle_jar.is_file() {
+                let runtime_dir = resources.join("runtime");
+                let data_dir = home_dir()
+                    .join("Library")
+                    .join("Application Support")
+                    .join("ZeQi")
+                    .join("data");
+                let logs_dir = data_dir.join("logs");
+                let template_db = resources.join("app").join("template").join("zeqi.db");
+                let java_exe = find_java_executable(Some(&runtime_dir), None).ok_or_else(|| {
+                    format!(
+                        "未找到 Java 21 运行时（已检查 {} 与系统 JAVA_HOME）。请确认安装包 runtime/jre 目录完整。",
+                        runtime_dir.join("jre").display()
+                    )
+                })?;
+                return Ok(LaunchLayout {
+                    mode: "APP_BUNDLE",
+                    work_dir: resources,
+                    jar_path: bundle_jar,
+                    java_exe,
+                    runtime_dir: Some(runtime_dir),
+                    data_dir: Some(data_dir),
+                    template_db: template_db.is_file().then_some(template_db),
+                    launcher_log: logs_dir.join("launcher.log"),
+                    logs_dir,
+                });
+            }
+        }
+    }
 
     // 1. 便携分发目录：<exe_dir>/app/zeqi.jar
     let portable_jar = exe_dir.join("app").join("zeqi.jar");
