@@ -10,6 +10,7 @@ config.yaml
 *.ipr
 .idea
 *.sh
+!scripts/*.sh
 CLAUDE.md
 AGENTS.md
 .claude
