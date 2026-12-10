@@ -90,11 +90,11 @@ if [ -z "$JAR" ] || [ ! -f "$TEMPLATE_DB" ] || [ -z "$DRIVER_PKG" ]; then
     EXPECTED_SIZE="$(printf '%s' "$bundle_block" | grep -E '"size"' | head -1 | sed -E 's/.*"size"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/')"
     EXPECTED_SHA="$(printf '%s' "$bundle_block" | grep -E '"sha256"' | head -1 | sed -E 's/.*"sha256"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
   else
-    echo "-- 警告：无法获取 $MANIFEST_URL，更新包将跳过文件名/大小/哈希断言（仅保留结构断言）"
+    echo "-- 警告：无法获取 ${MANIFEST_URL}，更新包将跳过文件名/大小/哈希断言（仅保留结构断言）"
   fi
 
   if [ ! -f "$ZIP" ]; then
-    echo "-- 下载官方更新包 v$VERSION（跳平台资源）"
+    echo "-- 下载官方更新包 v${VERSION}（跳平台资源）"
     curl -fsSL -o "$ZIP" \
       "https://github.com/banbanzhige/zeqi/releases/download/v$VERSION/zeqi-update-v$VERSION.zip"
   fi
@@ -102,12 +102,12 @@ if [ -z "$JAR" ] || [ ! -f "$TEMPLATE_DB" ] || [ -z "$DRIVER_PKG" ]; then
   # 基准齐全时逐项校验：文件名、大小、sha256，任一不符即中止
   if [ -n "$EXPECTED_ASSET" ] && [ -n "$EXPECTED_SIZE" ] && [ -n "$EXPECTED_SHA" ]; then
     actual_asset="$(basename "$ZIP")"
-    [ "$actual_asset" = "$EXPECTED_ASSET" ] || { echo "更新包文件名不符: 期望 $EXPECTED_ASSET，实际 $actual_asset"; exit 1; }
+    [ "$actual_asset" = "$EXPECTED_ASSET" ] || { echo "更新包文件名不符: 期望 ${EXPECTED_ASSET}，实际 $actual_asset"; exit 1; }
     actual_size="$(stat -f %z "$ZIP")"
     [ "$actual_size" = "$EXPECTED_SIZE" ] || { echo "更新包大小不符: 期望 $EXPECTED_SIZE 字节，实际 $actual_size 字节"; exit 1; }
     actual_sha="$(shasum -a 256 "$ZIP" | awk '{print $1}')"
-    [ "$actual_sha" = "$EXPECTED_SHA" ] || { echo "更新包 sha256 不符: 期望 $EXPECTED_SHA，实际 $actual_sha"; exit 1; }
-    echo "-- 更新包校验通过: $EXPECTED_ASSET（$actual_size 字节，sha256 $actual_sha）"
+    [ "$actual_sha" = "$EXPECTED_SHA" ] || { echo "更新包 sha256 不符: 期望 ${EXPECTED_SHA}，实际 $actual_sha"; exit 1; }
+    echo "-- 更新包校验通过: ${EXPECTED_ASSET}（$actual_size 字节，sha256 ${actual_sha}）"
   fi
 
   # 结构断言：包内不得含 Windows 二进制；条目必须落在清单允许的目录/文件内
@@ -154,7 +154,7 @@ else
     expected_sha="$(awk -v f="node-v$NODE_VER-darwin-$NODE_ARCH.tar.gz" '$2 == f { print $1 }' "$WORK_DIR/node.SHASUMS256.txt")"
     [ -n "$expected_sha" ] || { echo "无法从 SHASUMS256.txt 取得 Node 压缩包校验和"; exit 1; }
     actual_sha="$(shasum -a 256 "$WORK_DIR/node.tar.gz" | awk '{print $1}')"
-    [ "$expected_sha" = "$actual_sha" ] || { echo "Node 压缩包 sha256 校验失败（期望 $expected_sha，实际 $actual_sha）"; exit 1; }
+    [ "$expected_sha" = "$actual_sha" ] || { echo "Node 压缩包 sha256 校验失败（期望 ${expected_sha}，实际 ${actual_sha}）"; exit 1; }
     mkdir -p "$NODE_DIR"
     tar xzf "$WORK_DIR/node.tar.gz" -C "$NODE_DIR" --strip-components=1
   fi
