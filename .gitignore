@@ -10,7 +10,7 @@ config.yaml
 *.ipr
 .idea
 *.sh
-!scripts/*.sh
+!scripts/package-desktop-macos.sh
 CLAUDE.md
 AGENTS.md
 .claude
