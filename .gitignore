@@ -78,6 +78,8 @@ runtime/
 # Tauri 2 桌面壳构建缓存与便携分发输出目录
 desktop/src-tauri/target/
 dist-desktop/
+# macOS 上 cargo test / tauri build 自动生成的权限 schema，不入库
+desktop/src-tauri/gen/schemas/macOS-schema.json
 
 # 本地内部规划与研发设计稿（不公开）
 plans/
