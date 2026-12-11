@@ -10,17 +10,23 @@ import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.worker.boss.Boss;
 import com.zeqi.worker.boss.BossConfig;
+import com.zeqi.worker.dto.JobProgressMessage;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.zeqi.worker.service.BossJobService;
 import com.zeqi.worker.utils.Bot;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.sqlite.SQLiteDataSource;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -32,6 +38,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -187,6 +194,65 @@ class BossMonitorFeatureTest {
         verify(worker).setConfig(runConfig.capture());
         assertFalse(runConfig.getValue().getAutoGreet());
         assertTrue(configService.getBossConfig().getAutoGreet());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void serviceRecordsRiskBeforeLoginExpiryAndEmitsTerminalLoginEventAfterHistory(boolean risk) {
+        PlaywrightManager browser = mock(PlaywrightManager.class);
+        when(browser.getBossPage()).thenReturn(mock(com.microsoft.playwright.Page.class));
+        when(browser.isLoggedIn("boss")).thenReturn(true);
+        var summary = new Boss.RunSummary(Boss.ExecutionMode.MONITOR_SCAN,
+                3, 1, 0, 0, risk, false, List.of()).withLoginExpired(true);
+        when(browser.callTrackingLoginExpiry(eq("boss"), any(), any())).thenReturn(summary);
+        ConfigService configService = mock(ConfigService.class);
+        when(configService.getBossConfig()).thenReturn(new BossConfig());
+        @SuppressWarnings("unchecked")
+        var workers = (org.springframework.beans.factory.ObjectProvider<Boss>) mock(org.springframework.beans.factory.ObjectProvider.class);
+        when(workers.getObject()).thenReturn(mock(Boss.class));
+        PlatformRiskCooldown cooldown = mock(PlatformRiskCooldown.class);
+        var service = new BossJobService(browser, configService, mock(BossService.class),
+                cooldown, workers, null, null);
+        List<JobProgressMessage> events = new ArrayList<>();
+
+        assertEquals(summary, service.executeMonitorScan(event -> {
+            if ("login_expired".equals(event.getType())) {
+                assertEquals("LOGIN_EXPIRED", service.getLastRun().status());
+            }
+            events.add(event);
+        }, "MANUAL"));
+        assertEquals(risk ? "RISK_PAUSED" : "LOGIN_EXPIRED", service.getLastRun().status());
+        assertEquals(!risk, events.stream().anyMatch(event -> "login_expired".equals(event.getType())));
+        if (risk) {
+            verify(cooldown).recordPause(eq("boss"), any());
+        } else {
+            verify(cooldown, never()).recordPause(any(), any());
+        }
+        verify(browser, never()).trySyncRotatedCookies(any(), any());
+    }
+
+    @Test
+    void schedulerDoesNotScheduleAnotherScanWhenBothRiskAndLoginExpiryAreReported() {
+        PlaywrightManager browser = mock(PlaywrightManager.class);
+        when(browser.ensureLoggedInOrWake("boss")).thenReturn(true);
+        ConfigService configService = mock(ConfigService.class);
+        BossConfig cfg = new BossConfig();
+        cfg.setMonitorEnabled(true);
+        when(configService.getBossConfig()).thenReturn(cfg);
+        BossJobService service = mock(BossJobService.class);
+        when(service.executeMonitorScan(any(), eq("MANUAL"))).thenReturn(
+                new Boss.RunSummary(Boss.ExecutionMode.MONITOR_SCAN, 1, 1, 0, 0, true, false, List.of())
+                        .withLoginExpired(true));
+        BossMonitorScheduler scheduler = new BossMonitorScheduler(configService, mock(BossService.class), service, browser);
+        scheduler.setNextScanAtForTest(LocalDateTime.now().plusMinutes(1));
+
+        assertEquals(true, scheduler.triggerScanNow(null).get("success"));
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            while (ReflectionTestUtils.getField(scheduler, "nextScanAt") != null) {
+                Thread.sleep(10);
+            }
+        });
+        assertEquals(true, scheduler.getStatusSnapshot().get("pausedByRisk"));
     }
 
     @Test

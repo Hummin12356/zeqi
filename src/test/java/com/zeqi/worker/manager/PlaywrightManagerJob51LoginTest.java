@@ -98,6 +98,7 @@ class PlaywrightManagerJob51LoginTest {
         when(loc.count()).thenReturn(1);
         when(loc.isVisible(any())).thenReturn(true);
         when(loc.textContent()).thenReturn(text);
+        when(loc.textContent(any())).thenReturn(text);
         return loc;
     }
 
@@ -191,6 +192,7 @@ class PlaywrightManagerJob51LoginTest {
         Locator visibleChromeNode = mock(Locator.class);
         when(visibleChromeNode.isVisible(any())).thenReturn(true);
         when(visibleChromeNode.textContent()).thenReturn("测试用户");
+        when(visibleChromeNode.textContent(any())).thenReturn("测试用户");
 
         Locator dualUserInfo = mock(Locator.class);
         when(dualUserInfo.count()).thenReturn(2);
@@ -258,7 +260,7 @@ class PlaywrightManagerJob51LoginTest {
 
         BrowserContext ctx = mock(BrowserContext.class);
         pm.setContextForTest(ctx);
-        pm.clear51jobCookies();
+        pm.logout("51job");
 
         ArgumentCaptor<BrowserContext.ClearCookiesOptions> captor =
                 ArgumentCaptor.forClass(BrowserContext.ClearCookiesOptions.class);

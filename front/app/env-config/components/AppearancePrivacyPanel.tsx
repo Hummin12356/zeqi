@@ -19,6 +19,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Switch } from '@/components/ui/switch'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
+import BrowserEngineSettingsCard from './BrowserEngineSettingsCard'
 import { API_BASE } from '@/lib/api'
 import {
   CHART_MOTION_CHANGED_EVENT,
@@ -579,6 +580,9 @@ export default function AppearancePrivacyPanel() {
           )}
         </CardContent>
       </Card>
+
+      {/* 4. 采集浏览器内核兜底切换与网络代理 */}
+      <BrowserEngineSettingsCard />
 
       {/* 招聘平台侧栏管理（6 平台默认全显，任意不常用平台可收进隐藏折叠分组） */}
       <Card className="border-border/80 bg-card/85 shadow-sm">

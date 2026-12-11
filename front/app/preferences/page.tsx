@@ -30,6 +30,7 @@ import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
 import { JobIntentBrandIcon } from '@/app/components/PageBrandIcons'
 import { SearchableCitySelect, SearchableDistrictSelect } from '@/app/components/CityDistrictPicker'
+import { CommuteOriginField } from '@/app/components/CommuteOriginField'
 import { API_BASE } from '@/lib/api'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
 import { createSSEWithBackoff } from '@/lib/sse'
@@ -2361,6 +2362,14 @@ export default function PreferencesPage() {
                     })}
                   </div>
                 </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-200/70 dark:border-white/10">
+                <CommuteOriginField
+                  city={profile.homeCity}
+                  preferredDistricts={profile.preferredDistricts}
+                  showMapShortcut
+                />
               </div>
             </CardContent>
           </Card>

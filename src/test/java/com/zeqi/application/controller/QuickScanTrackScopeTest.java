@@ -28,7 +28,7 @@ class QuickScanTrackScopeTest {
 
     @BeforeEach
     void setUp() {
-        var bossController = new BossController(null, null, null, boss);
+        var bossController = new BossController(null, null, boss);
         var liepinController = new LiepinController();
         var zhilianController = new ZhilianController();
         var jobController = new JobController(null, null, null, null);

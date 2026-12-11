@@ -70,8 +70,28 @@ public class Job51 {
             List<Long> newJobIds,
             int failedKeywordCount,
             String lastError,
-            Map<Long, List<Long>> newJobIdsByTrack
+            Map<Long, List<Long>> newJobIdsByTrack,
+            boolean hitLoginExpired
     ) {
+        public RunSummary(
+                int scannedCount,
+                int newJobCount,
+                int qualifiedNewJobCount,
+                int deliveredCount,
+                int listRefreshedCount,
+                int detailClickedCount,
+                int changeDetectedCount,
+                boolean hitSecurityVerify,
+                boolean hitDailyLimit,
+                boolean stoppedByUser,
+                List<Long> newJobIds,
+                int failedKeywordCount,
+                String lastError,
+                Map<Long, List<Long>> newJobIdsByTrack
+        ) {
+            this(scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, listRefreshedCount, detailClickedCount, changeDetectedCount, hitSecurityVerify, hitDailyLimit, stoppedByUser, newJobIds, failedKeywordCount, lastError, newJobIdsByTrack, false);
+        }
+
         public RunSummary(
                 int scannedCount,
                 int newJobCount,
@@ -87,7 +107,7 @@ public class Job51 {
                 int failedKeywordCount,
                 String lastError
         ) {
-            this(scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, listRefreshedCount, detailClickedCount, changeDetectedCount, hitSecurityVerify, hitDailyLimit, stoppedByUser, newJobIds, failedKeywordCount, lastError, Map.of());
+            this(scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, listRefreshedCount, detailClickedCount, changeDetectedCount, hitSecurityVerify, hitDailyLimit, stoppedByUser, newJobIds, failedKeywordCount, lastError, Map.of(), false);
         }
 
         public RunSummary(
@@ -204,6 +224,7 @@ public class Job51 {
 
     private boolean isLimit = false;
     private boolean hitSecurityVerify = false;
+    private boolean hitLoginExpired = false;
     private boolean stoppedByUser = false;
     private int scannedCount = 0;
     private int newJobCount = 0;
@@ -224,6 +245,7 @@ public class Job51 {
         currentPageNum = 0;
         isLimit = false;
         hitSecurityVerify = false;
+        hitLoginExpired = false;
         stoppedByUser = false;
         scannedCount = 0;
         newJobCount = 0;
@@ -321,8 +343,12 @@ public class Job51 {
                         sendProgress("任务已手动停止", null, null);
                         break;
                     }
+                    if (hitLoginExpired) {
+                        sendProgress("检测到 51job 登录态已失效，已暂停任务，请重新登录后重试", null, null);
+                        break;
+                    }
                     if (hitSecurityVerify) {
-                        sendProgress("检测到 51job 访问验证或登录态失效，已暂停任务保护账号", null, null);
+                        sendProgress("检测到 51job 访问验证，已暂停任务保护账号", null, null);
                         break;
                     }
                     if (effectiveAutoDeliver && isLimit) {
@@ -353,7 +379,7 @@ public class Job51 {
             }
 
             // 通道 2（辅助）：关键词搜索
-            if (hasKeywordWork && !stoppedByUser && !hitSecurityVerify && !(effectiveAutoDeliver && isLimit)) {
+            if (hasKeywordWork && !stoppedByUser && !isBlocked() && !(effectiveAutoDeliver && isLimit)) {
                 int kwIdx = 0;
                 for (String keyword : keywords) {
                     kwIdx++;
@@ -362,8 +388,12 @@ public class Job51 {
                         sendProgress("任务已手动停止", null, null);
                         break;
                     }
+                    if (hitLoginExpired) {
+                        sendProgress("检测到 51job 登录态已失效，已暂停任务，请重新登录后重试", null, null);
+                        break;
+                    }
                     if (hitSecurityVerify) {
-                        sendProgress("检测到 51job 访问验证或登录态失效，已暂停任务保护账号", null, null);
+                        sendProgress("检测到 51job 访问验证，已暂停任务保护账号", null, null);
                         break;
                     }
                     if (effectiveAutoDeliver && isLimit) {
@@ -585,8 +615,9 @@ public class Job51 {
     ) {
         DeliveryBlock block = findDeliveryBlock(targetPage);
         if (block != DeliveryBlock.NONE) {
-            hitSecurityVerify = true;
-            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "点击申请后触发 51job 登录或访问验证，未完成投递", block);
+            recordBlock(block);
+            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE,
+                    block.loginExpired() ? "51job 登录态已失效，请重新登录后重试" : "点击申请后触发 51job 访问验证，未完成投递", block);
         }
 
         if (hasButtonTransitionedToApplied(clickedBtn, clickedHandle, actionScope)) {
@@ -1016,9 +1047,8 @@ public class Job51 {
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
             PlaywrightUtil.sleep(2);
 
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
-                log.warn("51job 导航搜索页命中登录跳转或访问验证: {}", safeUrl(page));
+            if (checkAndRecordBlock(page)) {
+                log.warn("51job 导航搜索页命中{}: {}", hitLoginExpired ? "登录失效" : "访问验证", safeUrl(page));
                 return;
             }
 
@@ -1036,7 +1066,7 @@ public class Job51 {
                     stoppedByUser = true;
                     return;
                 }
-                if (hitSecurityVerify) {
+                if (isBlocked()) {
                     return;
                 }
 
@@ -1049,9 +1079,8 @@ public class Job51 {
                         break;
                     }
                     PlaywrightUtil.sleep(2);
-                    if (isSecurityOrLoginPage(page)) {
-                        hitSecurityVerify = true;
-                        log.warn("51job 翻页后命中访问验证/登录重定向: {}", safeUrl(page));
+                    if (checkAndRecordBlock(page)) {
+                        log.warn("51job 翻页后命中{}: {}", hitLoginExpired ? "登录失效" : "访问验证", safeUrl(page));
                         break;
                     }
                 }
@@ -1068,7 +1097,7 @@ public class Job51 {
                         ? Integer.MAX_VALUE
                         : Math.max(0, maxScanForKeyword - scannedForKeyword);
                 int processed = collectCurrentPage(cleanKeyword, remainingBudget, effectiveAutoDeliver);
-                if (processed < 0 || hitSecurityVerify || stoppedByUser || isLimit) {
+                if (processed < 0 || isBlocked() || stoppedByUser || isLimit) {
                     break;
                 }
                 if (processed == 0) {
@@ -1092,8 +1121,7 @@ public class Job51 {
 
     private int collectCurrentPage(String keyword, int remainingBudget, boolean effectiveAutoDeliver) {
         try {
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
+            if (checkAndRecordBlock(page)) {
                 return -1;
             }
 
@@ -1103,8 +1131,7 @@ public class Job51 {
                         new Page.WaitForSelectorOptions().setState(WaitForSelectorState.ATTACHED).setTimeout(10_000));
                 cardsMounted = true;
             } catch (Exception waitEx) {
-                if (isSecurityOrLoginPage(page)) {
-                    hitSecurityVerify = true;
+                if (checkAndRecordBlock(page)) {
                     return -1;
                 }
                 if (lastPageApiEntities.isEmpty()) {
@@ -1124,8 +1151,7 @@ public class Job51 {
                 } catch (Exception ignored) {}
             }
 
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
+            if (checkAndRecordBlock(page)) {
                 return -1;
             }
 
@@ -1240,7 +1266,7 @@ public class Job51 {
             // 低风控受控详情补抓（独立临时标签页 + 持久化日预算）
             fetchDetailsWithinBudget(detailCandidates);
 
-            if (hitSecurityVerify || stoppedByUser) {
+            if (isBlocked() || stoppedByUser) {
                 return -1;
             }
 
@@ -1255,8 +1281,7 @@ public class Job51 {
                         stoppedByUser = true;
                         return -1;
                     }
-                    if (hitSecurityVerify || isSecurityOrLoginPage(page)) {
-                        hitSecurityVerify = true;
+                    if (isBlocked() || checkAndRecordBlock(page)) {
                         return -1;
                     }
                     if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver() || !pj.cardIdVerified()) {
@@ -1309,7 +1334,7 @@ public class Job51 {
                             Locator receiptScope = pj.jobId().equals(extractJobIdFromCard(currentCard)) ? currentCard : null;
                             ApplyOutcome outcome = evaluateApplyOutcome(page, null, clickedHandle, receiptScope);
                             closeAnyModalOverlays();
-                            if (hitSecurityVerify || isLimit) return -1;
+                            if (isBlocked() || isLimit) return -1;
                             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
                                 job51Service.markDelivered(pj.jobId());
                                 deliveredCount++;
@@ -1320,7 +1345,7 @@ public class Job51 {
                         } else {
                             // 卡片无独立申请按钮时：仅勾选当前已核验的单张卡片并提交单条批量投递，杜绝错标其他岗位
                             if (!applySingleVerifiedCheckboxCard(currentCard, pj, dailyCap)) {
-                                if (hitSecurityVerify || stoppedByUser || isLimit) return -1;
+                                if (isBlocked() || stoppedByUser || isLimit) return -1;
                             }
                         }
                     } catch (Exception clickEx) {
@@ -1461,7 +1486,7 @@ public class Job51 {
         if (roundCap <= 0 || dailyCap <= 0) return;
 
         for (Job51Entity job : candidates) {
-            if (shouldStop() || hitSecurityVerify) break;
+            if (shouldStop() || isBlocked()) break;
             if (detailClickedCount >= roundCap) break;
             String link = normalizeJobLink(job.getJobLink(), job.getJobId());
             if (job.getJobId() == null || isBlank(link)) continue;
@@ -1477,9 +1502,8 @@ public class Job51 {
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
                 PlaywrightUtil.sleep(2);
 
-                if (isSecurityOrLoginPage(detailPage)) {
-                    log.warn("51job 详情页触发访问验证/登录重定向，停止本轮详情补抓与自动投递");
-                    hitSecurityVerify = true;
+                if (checkAndRecordBlock(detailPage)) {
+                    log.warn("51job 详情页触发{}，停止本轮详情补抓与自动投递", hitLoginExpired ? "登录失效" : "访问验证");
                     break;
                 }
                 if (!verifyDetailPageMatchesJob(detailPage, job.getJobId())) {
@@ -1492,7 +1516,7 @@ public class Job51 {
             } catch (Exception e) {
                 log.debug("补抓 51job 岗位详情失败 (jobId={}): {}", job.getJobId(), e.getMessage());
             } finally {
-                if (!updated && !hitSecurityVerify) {
+                if (!updated && !isBlocked()) {
                     try { job51Service.touchDetailAttempted(job.getJobId()); } catch (Exception ignored) {}
                 }
                 if (detailPage != null) {
@@ -1719,8 +1743,7 @@ public class Job51 {
                     return true;
                 }
             } catch (Exception e) {
-                if (isSecurityOrLoginPage(page)) {
-                    hitSecurityVerify = true;
+                if (checkAndRecordBlock(page)) {
                     return false;
                 }
                 PlaywrightUtil.sleep(1);
@@ -1742,8 +1765,7 @@ public class Job51 {
     private boolean waitForPageChange(int pageNum, Long previousFirstId, boolean responseReceived) {
         for (int check = 0; check < 5; check++) {
             if (shouldStop()) return false;
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
+            if (checkAndRecordBlock(page)) {
                 return false;
             }
             Integer activePage = readActiveSearchPage();
@@ -1876,6 +1898,26 @@ public class Job51 {
         return findDeliveryBlock(targetPage) != DeliveryBlock.NONE;
     }
 
+    private boolean isBlocked() {
+        return hitSecurityVerify || hitLoginExpired;
+    }
+
+    private boolean checkAndRecordBlock(Page targetPage) {
+        return recordBlock(findDeliveryBlock(targetPage));
+    }
+
+    private boolean recordBlock(DeliveryBlock block) {
+        if (block == DeliveryBlock.LOGIN_REQUIRED) {
+            hitLoginExpired = true;
+            return true;
+        }
+        if (block == DeliveryBlock.VERIFICATION_REQUIRED) {
+            hitSecurityVerify = true;
+            return true;
+        }
+        return false;
+    }
+
     private DeliveryBlock findDeliveryBlock(Page targetPage) {
         if (targetPage == null) return DeliveryBlock.NONE;
         // 仅检查 host + path，剔除 query 参数（避免搜索关键词 verify/login 误报风控）
@@ -1946,7 +1988,9 @@ public class Job51 {
                 stoppedByUser,
                 new ArrayList<>(newJobIds),
                 failedKeywordCount,
-                lastScanError
+                lastScanError,
+                Map.of(),
+                hitLoginExpired
         );
     }
 

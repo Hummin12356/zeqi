@@ -111,6 +111,8 @@ export type BossJob = {
   parsedSalaryMedianK?: number | null
   location?: string
   district?: string
+  distanceKm?: number | null
+  distanceNotApplicable?: boolean | null
   experience?: string
   degree?: string
   hrName?: string

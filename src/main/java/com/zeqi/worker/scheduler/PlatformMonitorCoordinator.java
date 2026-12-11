@@ -27,6 +27,8 @@ public class PlatformMonitorCoordinator {
     private final AtomicReference<String> activeBrowserPlatform = new AtomicReference<>(null);
     private final AtomicReference<ActiveTrackInfo> activeTrackInfo = new AtomicReference<>(null);
     private boolean maintenanceFrozen;
+    private boolean browserMaintenanceLocked;
+    private int foregroundBrowserOperations;
     private int activeAnalysisTasks;
 
     public record ActiveTrackInfo(String platform, Long trackId, String trackName) {}
@@ -39,7 +41,40 @@ public class PlatformMonitorCoordinator {
      */
     public synchronized boolean tryAcquireBrowserSlot(String platform) {
         String p = ScoringModels.normalizePlatform(platform);
-        return !maintenanceFrozen && activeBrowserPlatform.compareAndSet(null, p);
+        return !maintenanceFrozen && !browserMaintenanceLocked && activeBrowserPlatform.compareAndSet(null, p);
+    }
+
+    /**
+     * 浏览器维护锁（例如切换内核/代理安全重启或主动体检）：仅与浏览器抓取槽位互斥，不阻塞 AI 分析任务。
+     */
+    public synchronized boolean tryAcquireBrowserMaintenanceLock() {
+        if (maintenanceFrozen || browserMaintenanceLocked || activeBrowserPlatform.get() != null
+                || foregroundBrowserOperations != 0) {
+            return false;
+        }
+        browserMaintenanceLocked = true;
+        return true;
+    }
+
+    public synchronized void releaseBrowserMaintenanceLock() {
+        browserMaintenanceLocked = false;
+    }
+
+    public synchronized boolean isBrowserMaintenanceLocked() {
+        return browserMaintenanceLocked;
+    }
+
+    /** 手动登录与打开原页可与采集共存，并在操作结束前阻止浏览器维护。 */
+    public synchronized boolean tryBeginForegroundBrowserOperation() {
+        if (maintenanceFrozen || browserMaintenanceLocked) {
+            return false;
+        }
+        foregroundBrowserOperations++;
+        return true;
+    }
+
+    public synchronized void endForegroundBrowserOperation() {
+        foregroundBrowserOperations--;
     }
 
     public synchronized boolean tryAcquireAnalysisSlot() {
@@ -53,7 +88,8 @@ public class PlatformMonitorCoordinator {
     }
 
     public synchronized boolean tryFreezeMaintenance() {
-        if (maintenanceFrozen || activeBrowserPlatform.get() != null || activeAnalysisTasks != 0) return false;
+        if (maintenanceFrozen || browserMaintenanceLocked || activeBrowserPlatform.get() != null
+                || foregroundBrowserOperations != 0 || activeAnalysisTasks != 0) return false;
         maintenanceFrozen = true;
         return true;
     }

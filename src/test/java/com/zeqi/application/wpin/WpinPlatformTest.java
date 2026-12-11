@@ -873,6 +873,54 @@ class WpinPlatformTest {
         assertEquals(PlatformResumeModels.STATUS_SUCCESS, provider.fetchOnlineResume(ScoringModels.PLATFORM_WPIN).status());
     }
 
+    @Test
+    void wpinMonitorSchedulerMarksLoginExpiredBroadcastsSseAndSkipsCommSyncOnManualRun() throws Exception {
+        WpinService wpinService = mock(WpinService.class);
+        when(wpinService.getConfig()).thenReturn(WpinConfigDto.builder().monitorEnabled(false).build());
+        WpinCollector collector = mock(WpinCollector.class);
+        when(collector.executeCollection(isNull(), eq(false), any(), any())).thenReturn(
+                WpinCollector.CollectionResult.builder()
+                        .scannedCount(0)
+                        .newJobCount(0)
+                        .detailFetchedCount(0)
+                        .riskPaused(false)
+                        .loginExpired(true)
+                        .summaryMessage("外聘网登录态已失效，请重新登录后再启动采集。")
+                        .build()
+        );
+        PlaywrightManager browser = mock(PlaywrightManager.class);
+        when(browser.isLoggedIn(ScoringModels.PLATFORM_WPIN)).thenReturn(true);
+        var commAutoSync = mock(com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler.class);
+        var notificationRhythm = mock(com.zeqi.application.notification.service.NotificationRhythmService.class);
+
+        WpinMonitorScheduler scheduler = new WpinMonitorScheduler(wpinService, collector);
+        ReflectionTestUtils.setField(scheduler, "playwrightManager", browser);
+        ReflectionTestUtils.setField(scheduler, "commAutoSyncScheduler", commAutoSync);
+        ReflectionTestUtils.setField(scheduler, "notificationRhythmService", notificationRhythm);
+
+        var terminalEvents = new java.util.concurrent.CopyOnWriteArrayList<com.zeqi.worker.dto.JobProgressMessage>();
+        var statusSeenAtEvent = new AtomicReference<String>();
+        scheduler.setDefaultProgressBroadcaster(msg -> {
+            if ("login_expired".equals(msg.getType())) {
+                var lastRun = (com.zeqi.worker.service.BossJobService.RunHistoryItem)
+                        scheduler.getStatusSnapshot(false).get("lastRun");
+                statusSeenAtEvent.set(lastRun != null ? lastRun.status() : null);
+                terminalEvents.add(msg);
+            }
+        });
+
+        assertTrue(scheduler.runNowAsync(null, "MANUAL", false));
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (scheduler.isRunning() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20);
+        }
+        assertFalse(scheduler.isRunning());
+        assertEquals(1, terminalEvents.size(), "外聘网掉线必须广播 login_expired 终态 SSE");
+        assertEquals("LOGIN_EXPIRED", statusSeenAtEvent.get(), "广播终态 SSE 时最近一次执行记录应已落为 LOGIN_EXPIRED");
+        verify(commAutoSync, never()).notifyScanCompleted(anyString());
+        verify(notificationRhythm, never()).onPlatformAlertAsync(anyString(), anyString(), anyString());
+    }
+
     private static void stubAuthenticatedTab(PlaywrightManager browser, Page page) {
         stubNavigation(page);
         when(browser.isLoggedIn(ScoringModels.PLATFORM_WPIN)).thenReturn(true);

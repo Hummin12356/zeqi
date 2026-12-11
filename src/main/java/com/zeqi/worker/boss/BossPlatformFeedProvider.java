@@ -103,6 +103,9 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                 String url = resp.url();
                 if (resp.status() == 200 && url != null && isExpectationCandidateUrl(url)) {
                     String body = resp.text();
+                    if (playwrightManager != null) {
+                        playwrightManager.recordConsumedPlatformApiResponse(ScoringModels.PLATFORM_BOSS, url, body);
+                    }
                     if (parseExpectationSnapshot(body) != null) {
                         capturedPayloads.add(body);
                     }
@@ -120,6 +123,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED, "探测自选期望时遇到安全验证，已暂停保护账号");
         }
         if (isBossLoginPage(page)) {
+            if (playwrightManager != null) playwrightManager.markLoginExpired("boss");
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_NOT_LOGGED_IN, "Boss 直聘登录态已失效，请重新登录");
         }
 
@@ -139,6 +143,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                     "探测自选期望时遇到安全验证，已暂停保护账号");
         }
         if (isBossLoginPage(page)) {
+            if (playwrightManager != null) playwrightManager.markLoginExpired("boss");
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_NOT_LOGGED_IN,
                     "Boss 直聘登录态已失效，请重新登录");
         }
@@ -170,6 +175,9 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                 String url = resp.url();
                 if (resp.status() == 200 && url != null && isFavoriteCandidateUrl(url)) {
                     String body = resp.text();
+                    if (playwrightManager != null) {
+                        playwrightManager.recordConsumedPlatformApiResponse(ScoringModels.PLATFORM_BOSS, url, body);
+                    }
                     if (body != null && body.startsWith("{")) {
                         capturedPayloads.add(body);
                     }
@@ -187,6 +195,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
             return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_RISK_PAUSED, "读取收藏列表时遇到安全验证，已暂停保护账号");
         }
         if (isBossLoginPage(page)) {
+            if (playwrightManager != null) playwrightManager.markLoginExpired("boss");
             return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_NOT_LOGGED_IN, "Boss 直聘登录态已失效，请重新登录");
         }
 
@@ -208,6 +217,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                         "读取收藏列表时遇到安全验证，已暂停保护账号");
             }
             if (isBossLoginPage(page)) {
+                if (playwrightManager != null) playwrightManager.markLoginExpired("boss");
                 return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_NOT_LOGGED_IN,
                         "Boss 直聘登录态已失效，请重新登录");
             }

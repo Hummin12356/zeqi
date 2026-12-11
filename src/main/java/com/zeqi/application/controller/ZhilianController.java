@@ -319,16 +319,9 @@ public class ZhilianController {
     public ResponseEntity<Map<String, Object>> logoutZhilian() {
         Map<String, Object> response = new HashMap<>();
         try {
-            cookieService.clearCookieByPlatform("zhilian", "manual logout");
-            try {
-                playwrightManager.clearZhilianCookies();
-            } catch (Exception e) {
-                log.warn("清理智联招聘上下文Cookie时发生异常，但不影响退出流程: {}", e.getMessage());
-            }
-            playwrightManager.setLoginStatus("zhilian", false);
-
+            playwrightManager.logout("zhilian");
             response.put("success", true);
-            response.put("message", "智联招聘已退出登录，数据库Cookie和上下文Cookie均已清理");
+            response.put("message", "智联招聘已退出登录并清除本机登录状态");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("退出登录失败", e);
@@ -441,7 +434,7 @@ public class ZhilianController {
             if (!playwrightManager.ensureLoggedInOrWake("zhilian")) {
                 response.put("success", false);
                 response.put("message", playwrightManager.isPlatformReady("zhilian")
-                        ? "本地智联登录态已失效，已在受控浏览器打开登录页，请扫码后重试"
+                        ? "智联招聘未登录或会话已失效，请点击登录并扫码后重试"
                         : "请先登录智联招聘");
                 response.put("status", "not_logged_in");
                 return ResponseEntity.badRequest().body(response);

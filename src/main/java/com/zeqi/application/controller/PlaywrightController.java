@@ -1,5 +1,6 @@
 package com.zeqi.application.controller;
 
+import com.zeqi.application.security.LocalAccessGuard;
 import com.zeqi.worker.manager.PlaywrightManager;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.options.WaitUntilState;
@@ -64,12 +65,7 @@ public class PlaywrightController {
             HttpServletRequest request,
             @RequestBody(required = false) Map<String, Object> body
     ) {
-        String host = request != null ? request.getServerName() : "";
-        boolean localHost = "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)
-                || "::1".equals(host) || "[::1]".equals(host);
-        if (request == null || !localHost || !SystemLifecycleController.isLoopbackAddress(request.getRemoteAddr())) {
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "受控浏览器仅允许本机调用");
-        }
+        LocalAccessGuard.requireLocalAccess(request, "受控浏览器仅允许本机调用");
         String rawUrl = body != null && body.get("url") != null ? String.valueOf(body.get("url")) : null;
         String platformHint = body != null && body.get("platform") != null ? String.valueOf(body.get("platform")) : null;
         try {

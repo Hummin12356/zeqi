@@ -40,6 +40,7 @@ public class ConfigController {
 
         try {
             Map<String, String> configs = configService.getAllConfigsAsMap();
+            configs.keySet().removeIf(ConfigService.KEY_BROWSER_CUSTOM_PATH::equalsIgnoreCase);
 
             response.put("success", true);
             response.put("data", configs);
@@ -62,6 +63,9 @@ public class ConfigController {
      */
     @GetMapping("/{key}")
     public ResponseEntity<Map<String, Object>> getConfigByKey(@PathVariable String key) {
+        if (ConfigService.KEY_BROWSER_CUSTOM_PATH.equalsIgnoreCase(key)) {
+            return ResponseEntity.notFound().build();
+        }
         Map<String, Object> response = new HashMap<>();
 
         try {

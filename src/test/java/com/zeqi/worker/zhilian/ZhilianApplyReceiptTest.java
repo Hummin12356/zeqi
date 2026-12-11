@@ -8,6 +8,8 @@ import com.microsoft.playwright.ElementHandle;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -161,7 +163,7 @@ class ZhilianApplyReceiptTest {
         worker.setPage(page);
         worker.setConfig(new ZhilianConfig());
 
-        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, applyBtn, false, null);
+        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, applyBtn, null, false, null, true);
         assertEquals(ZhiLian.ApplyState.UNCONFIRMED, outcome.state(),
                 "无关的「收藏成功」提示绝不能误判为已投递，应返回待核对状态");
     }
@@ -183,7 +185,7 @@ class ZhilianApplyReceiptTest {
         worker.setPage(page);
         worker.setConfig(new ZhilianConfig());
 
-        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, staleBtnLocator, appliedHandle, false, null);
+        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, staleBtnLocator, appliedHandle, false, null, true);
         assertEquals(ZhiLian.ApplyState.CONFIRMED_SUCCESS, outcome.state(),
                 "申请按钮文案从「申请职位」变为「已申请」后，应通过稳定 DOM 句柄准确判为 CONFIRMED_SUCCESS");
     }
@@ -205,10 +207,93 @@ class ZhilianApplyReceiptTest {
         worker.setPage(page);
         worker.setConfig(new ZhilianConfig());
 
-        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, applyBtn, false, null);
+        ZhiLian.ApplyOutcome outcome = worker.evaluateApplyOutcome(page, applyBtn, null, false, null, true);
         assertEquals(ZhiLian.ApplyState.EXPLICIT_FAILURE, outcome.state(),
                 "弹窗明确提示「简历不完整，无法申请」必须判定为明确失败");
         assertTrue(outcome.message().contains("简历不完整"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void onlyNewResumeAndGreetingReceiptConfirmsDelivery(boolean visibleBeforeClick) {
+        ZhilianService svc = mock(ZhilianService.class);
+        Page page = mock(Page.class);
+        ZhilianJobDataEntity job = applicationJob();
+        Locator empty = emptyLocator();
+        BrowserContext context = mock(BrowserContext.class);
+        when(page.url()).thenReturn(job.getJobLink());
+        when(page.locator(anyString())).thenReturn(empty);
+        when(page.context()).thenReturn(context);
+
+        AtomicBoolean receiptVisible = new AtomicBoolean(visibleBeforeClick);
+        Locator receipt = mock(Locator.class);
+        when(page.getByText(eq("已向对方发送简历和打招呼语"), any(Page.GetByTextOptions.class))).thenReturn(receipt);
+        when(receipt.filter(any(Locator.FilterOptions.class))).thenReturn(receipt);
+        when(receipt.count()).thenAnswer(inv -> receiptVisible.get() ? 1 : 0);
+
+        Locator applyBtn = visibleLocator("申请职位", "summary-plane__action");
+        when(page.locator("button.summary-plane__action")).thenReturn(applyBtn);
+        doAnswer(inv -> {
+            receiptVisible.set(true);
+            return null;
+        }).when(applyBtn).click(any(Locator.ClickOptions.class));
+
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult result = worker.deliverSingleJob(job);
+            assertEquals(!visibleBeforeClick, result.success());
+            assertEquals(visibleBeforeClick ? "待核对" : "已投递", result.deliveryStatus());
+            assertFalse(result.alreadyApplied());
+        }
+        verify(applyBtn).click(any(Locator.ClickOptions.class));
+        verify(svc).recordDeliverAttempt();
+        verify(svc, times(visibleBeforeClick ? 0 : 1)).markDeliveredById(job.getId());
+        verify(svc, never()).syncAlreadyDeliveredById(anyLong());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void confirmedHistoricalApplicationIsSkippedWithoutRecordingAnAttempt(boolean alreadySaved) {
+        ZhilianService svc = mock(ZhilianService.class);
+        Page page = mock(Page.class);
+        ZhilianJobDataEntity job = applicationJob();
+        if (alreadySaved) {
+            job.setDeliveryStatus("已投递");
+            job.setJobLink(null);
+        } else {
+            Locator empty = emptyLocator();
+            Locator applied = visibleLocator("已申请", "job-detail-summary__apply");
+            when(page.url()).thenReturn(job.getJobLink());
+            when(page.locator(anyString())).thenReturn(empty);
+            when(page.locator(contains("button.job-detail-summary__apply:has-text('已申请')"))).thenReturn(applied);
+        }
+
+        ZhiLian worker = new ZhiLian(svc);
+        worker.setPage(page);
+        worker.setConfig(new ZhilianConfig());
+        try (var delays = mockStatic(PlaywrightUtil.class)) {
+            ZhiLian.SingleDeliverResult result = worker.deliverSingleJob(job);
+            assertTrue(result.success());
+            assertTrue(result.alreadyApplied());
+            assertEquals("已投递", result.deliveryStatus());
+        }
+        if (alreadySaved) verifyNoInteractions(page);
+        verify(svc, times(alreadySaved ? 0 : 1)).syncAlreadyDeliveredById(job.getId());
+        verify(svc, never()).markDeliveredById(anyLong());
+        verify(svc, never()).recordDeliverAttempt();
+    }
+
+    private static ZhilianJobDataEntity applicationJob() {
+        ZhilianJobDataEntity job = new ZhilianJobDataEntity();
+        job.setId(99L);
+        job.setJobId("CC126");
+        job.setJobTitle("Java开发");
+        job.setCompanyName("测试科技");
+        job.setJobLink("https://jobs.zhaopin.com/CC126.htm");
+        job.setDeliveryStatus("未投递");
+        return job;
     }
 
     @Test
@@ -236,13 +321,7 @@ class ZhilianApplyReceiptTest {
         worker.setConfig(new ZhilianConfig());
         worker.setShouldStopCallback(stop::get);
 
-        ZhilianJobDataEntity job = new ZhilianJobDataEntity();
-        job.setId(99L);
-        job.setJobId("CC126");
-        job.setJobTitle("Java开发");
-        job.setCompanyName("测试科技");
-        job.setJobLink("https://jobs.zhaopin.com/CC126.htm");
-        job.setDeliveryStatus("未投递");
+        ZhilianJobDataEntity job = applicationJob();
 
         ZhiLian.SingleDeliverResult res = worker.deliverSingleJob(job);
         assertFalse(res.success());

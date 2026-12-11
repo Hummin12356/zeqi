@@ -28,6 +28,7 @@ import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.scoring.service.BossRecommendationService;
 import com.zeqi.application.scoring.service.CompanyResearchService;
+import com.zeqi.application.scoring.service.GeoLocationService;
 import com.zeqi.application.scoring.service.MarketInsightService;
 import com.zeqi.application.scoring.service.OverviewService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
@@ -677,6 +678,212 @@ class CrossPlatformOverviewP5CTest {
         var regenerated = aiDeepService.analyzeJob("zhilian", zhilianJob, null, null);
         assertEquals(2, regenerated.getCompanyCacheVersion());
         assertFalse(aiDeepService.getAiReportForJob("zhilian", 501L, null).isCompanyCacheStale());
+    }
+
+    @Test
+    void zhilianDistanceSortFiltersBeforeOrderingAllPagesAndUsesOnlyPreciseWorkplaces() {
+        LocalDateTime now = LocalDateTime.now();
+        BossJobDataEntity farther = distanceJob(71L, "较远现场岗", "南宁·青秀区", 108.34);
+        farther.setCreatedAt(now);
+        BossJobDataEntity nearbyCached = distanceJob(72L, "较近缓存岗", "南宁·青秀区", null);
+        nearbyCached.setCreatedAt(now.minusDays(2));
+        nearbyCached.setCompanyAddress("南宁青秀区测试路1号");
+        BossJobDataEntity excluded = distanceJob(73L, "其他城市岗", "柳州·城中区", 108.30);
+        BossJobDataEntity district = distanceJob(74L, "区级估算岗", "南宁·青秀区", null);
+        BossJobDataEntity city = distanceJob(75L, "市级估算岗", "南宁", null);
+        BossJobDataEntity remote = distanceJob(76L, "全远程岗", "南宁·青秀区", 108.301);
+        remote.setJobDescription("本岗位为全远程办公");
+        BossJobDataEntity hybrid = distanceJob(77L, "混合办公岗", "南宁·青秀区", 108.312);
+        hybrid.setJobDescription("支持混合办公，也可选择全远程工作");
+        BossJobDataEntity remoteInterview = distanceJob(78L, "远程面试岗", "南宁·青秀区", 108.316);
+        remoteInterview.setJobDescription("全远程面试，工作地点在南宁市");
+
+        var adapter = stubAdapter("zhilian", List.of(farther, nearbyCached, excluded, district, city, remote, hybrid, remoteInterview));
+        var profileService = mock(PreferenceProfileService.class);
+        when(profileService.getOrCreateActiveProfile()).thenReturn(PreferenceProfileDto.builder()
+                .scoringRevision(1L).profileInputHash("h1").build());
+        var preScreenService = mock(PreScreenScoringService.class);
+        when(preScreenService.rescoreJobsConsistent(anyString(), any()))
+                .thenReturn(new PreScreenScoringService.RescoreSummary(0, 0, 1, false));
+        var service = new BossRecommendationService(mock(BossService.class), profileService, preScreenService,
+                mock(JobEvaluationMapper.class));
+        service.setAdapterRegistry(new PlatformJobAdapterRegistry(List.of(adapter)));
+
+        var geoService = spy(new GeoLocationService(null, null, null));
+        String queryKey = GeoLocationService.buildQueryKey("南宁", nearbyCached.getCompanyAddress());
+        var cached = new GeoLocationService.GeoCacheRecord(queryKey, "南宁", 108.302, 22.81,
+                nearbyCached.getCompanyAddress(), "青秀区", null, GeoLocationService.SOURCE_AMAP_GEOCODE, "OK");
+        doReturn(Map.of(queryKey, cached)).when(geoService).loadAllCache();
+        ReflectionTestUtils.setField(service, "geoLocationService", geoService);
+
+        var invalidOrigin = distancePage(service, null, 1, 1, new GeoLocationService.GeoPoint(Double.NaN, 22.81));
+        assertEquals("score", invalidOrigin.getSortBy());
+        assertEquals(71L, invalidOrigin.getItems().getFirst().getId());
+        assertNull(invalidOrigin.getHasDistanceResults());
+        verifyNoInteractions(geoService);
+
+        var origin = new GeoLocationService.GeoPoint(108.30, 22.81);
+        var page1 = distancePage(service, null, 1, 2, origin);
+        assertEquals("distance", page1.getSortBy());
+        assertEquals(7, page1.getTotal());
+        assertEquals(List.of(72L, 77L), page1.getItems().stream().map(RecommendationItemDto::getId).toList());
+        assertEquals(0.205, page1.getItems().getFirst().getDistanceKm(), 0.002);
+        verify(geoService).loadAllCache();
+        verify(geoService, never()).resolveForJob(argThat(job -> excluded.getId().equals(job.getId())), anyMap());
+
+        var page2 = distancePage(service, null, 2, 2, origin);
+        assertEquals(List.of(78L, 71L), page2.getItems().stream().map(RecommendationItemDto::getId).toList());
+        var page3 = distancePage(service, null, 3, 2, origin);
+        assertTrue(page3.getHasDistanceResults());
+        assertEquals(List.of(74L, 75L), page3.getItems().stream().map(RecommendationItemDto::getId).toList());
+        assertTrue(page3.getItems().stream().allMatch(it -> it.getDistanceKm() == null && !Boolean.TRUE.equals(it.getDistanceNotApplicable())));
+        var lastPage = distancePage(service, null, 4, 2, origin);
+        assertEquals(76L, lastPage.getItems().getFirst().getId());
+        assertTrue(lastPage.getItems().getFirst().getDistanceNotApplicable());
+        assertNull(lastPage.getItems().getFirst().getDistanceKm());
+
+        var onlyEstimates = distancePage(service, "估算岗", 1, 2, origin);
+        assertEquals(2, onlyEstimates.getTotal());
+        assertFalse(onlyEstimates.getHasDistanceResults());
+    }
+
+    @Test
+    void distanceSortWithoutQueryOriginUsesBackendFallbackAndControllerCrud() {
+        BossJobDataEntity nearQingxiu = distanceJob(81L, "青秀区近岗", "南宁·青秀区", 108.392);
+        nearQingxiu.setLatitude(22.815);
+        BossJobDataEntity nearXixiangtang = distanceJob(82L, "西乡塘近岗", "南宁·西乡塘区", 108.307);
+        nearXixiangtang.setLatitude(22.833);
+
+        var adapter = stubAdapter("boss", List.of(nearQingxiu, nearXixiangtang));
+        var profileService = mock(PreferenceProfileService.class);
+        PreferenceProfileDto profile = PreferenceProfileDto.builder()
+                .scoringRevision(1L)
+                .profileInputHash("h1")
+                .homeCity("南宁")
+                .preferredDistricts(List.of("青秀区"))
+                .build();
+        when(profileService.getOrCreateActiveProfile()).thenReturn(profile);
+
+        var preScreenService = mock(PreScreenScoringService.class);
+        when(preScreenService.rescoreJobsConsistent(anyString(), any(), anyLong()))
+                .thenReturn(new PreScreenScoringService.RescoreSummary(0, 0, 1, false));
+        var service = new BossRecommendationService(mock(BossService.class), profileService, preScreenService,
+                mock(JobEvaluationMapper.class));
+        service.setAdapterRegistry(new PlatformJobAdapterRegistry(List.of(adapter)));
+
+        java.util.concurrent.atomic.AtomicReference<String> storedOrigins = new java.util.concurrent.atomic.AtomicReference<>();
+        ConfigService configService = mock(ConfigService.class);
+        when(configService.getConfigValue(GeoLocationService.CONFIG_KEY_COMMUTE_ORIGINS))
+                .thenAnswer(inv -> storedOrigins.get());
+        when(configService.updateConfig(eq(GeoLocationService.CONFIG_KEY_COMMUTE_ORIGINS), anyString()))
+                .thenAnswer(inv -> {
+                    storedOrigins.set(inv.getArgument(1));
+                    return true;
+                });
+        GeoLocationService geoService = new GeoLocationService(null, configService, null);
+        ReflectionTestUtils.setField(service, "geoLocationService", geoService);
+
+        ScoringController controller = new ScoringController(
+                profileService, preScreenService, service, null, geoService, null,
+                mock(BossService.class), null, null, null, null, null, null, null, null
+        );
+
+        // 1. 未手动设点时，不传 originLng/originLat 也可静默按「求职意向」意向区（青秀区）排序
+        RecommendationPagedResult fallbackPage = controller.listPlatformRecommendations(
+                "boss", null, null, null, null, null, null, null, null, null, false,
+                null, "DEFAULT", false, false, false, false, null, "distance",
+                1, 10, false, null, null, null, null, null, false, null, null
+        );
+        assertEquals("distance", fallbackPage.getSortBy());
+        assertTrue(Boolean.TRUE.equals(fallbackPage.getHasDistanceResults()));
+        assertNotNull(fallbackPage.getDistanceOrigin());
+        assertEquals(GeoLocationService.ORIGIN_SOURCE_PREFERRED_DISTRICT, fallbackPage.getDistanceOrigin().getSource());
+        assertTrue(fallbackPage.getDistanceOrigin().isEstimated());
+        assertEquals(List.of(81L, 82L), fallbackPage.getItems().stream().map(RecommendationItemDto::getId).toList());
+
+        // 2. 通过统一接口保存西乡塘区常驻点后，列表排序自动翻转且透出用户起点摘要
+        ResponseEntity<Map<String, Object>> putResp = controller.saveCommuteOrigin(Map.of(
+                "city", "南宁",
+                "lng", 108.3065,
+                "lat", 22.8328,
+                "label", "西乡塘地铁站",
+                "query", "西乡塘地铁站",
+                "precision", GeoLocationService.PRECISION_EXACT,
+                "source", GeoLocationService.ORIGIN_SOURCE_USER_MANUAL
+        ));
+        assertEquals(200, putResp.getStatusCode().value());
+        assertEquals(Boolean.TRUE, putResp.getBody().get("success"));
+
+        var legacyResp = controller.saveCommuteOrigin(Map.of(
+                "city", "南宁", "lng", 108.39, "lat", 22.81,
+                "label", "旧版地图点", "onlyIfAbsent", true
+        ));
+        assertEquals(Boolean.TRUE, legacyResp.getBody().get("success"));
+        assertEquals("西乡塘地铁站", geoService.loadCommuteOriginStore().byCity().get("南宁").label());
+
+        RecommendationPagedResult manualPage = controller.listPlatformRecommendations(
+                "boss", null, null, null, null, null, null, null, null, null, false,
+                null, "DEFAULT", false, false, false, false, null, "distance",
+                1, 10, false, null, null, null, null, null, false, null, null
+        );
+        assertEquals("distance", manualPage.getSortBy());
+        assertNotNull(manualPage.getDistanceOrigin());
+        assertEquals("西乡塘地铁站", manualPage.getDistanceOrigin().getLabel());
+        assertEquals(GeoLocationService.ORIGIN_SOURCE_USER_MANUAL, manualPage.getDistanceOrigin().getSource());
+        assertFalse(manualPage.getDistanceOrigin().isEstimated());
+        assertEquals(List.of(82L, 81L), manualPage.getItems().stream().map(RecommendationItemDto::getId).toList());
+
+        // 3. exportAll=true 时即使带前后空格的 " distance " 也不触发距离排序（防止导出依赖或泄漏个人常驻点）
+        RecommendationPagedResult exported = controller.listPlatformRecommendations(
+                "boss", null, null, null, null, null, null, null, null, null, false,
+                null, "DEFAULT", false, false, false, false, null, " distance ",
+                1, 10, true, null, null, null, null, null, false, null, null
+        );
+        assertEquals("score", exported.getSortBy());
+        assertNull(exported.getDistanceOrigin());
+        assertNull(exported.getHasDistanceResults());
+
+        // 4. DELETE 接口清除后自动恢复 Level 3 意向区降级
+        ResponseEntity<Map<String, Object>> delResp = controller.deleteCommuteOrigin("南宁", null);
+        assertEquals(200, delResp.getStatusCode().value());
+        assertEquals(Boolean.TRUE, delResp.getBody().get("success"));
+
+        ResponseEntity<Map<String, Object>> getResp = controller.getCommuteOrigin("南宁", null, null);
+        assertEquals(200, getResp.getStatusCode().value());
+        var effectiveAfterDel = (GeoLocationService.EffectiveCommuteOrigin) getResp.getBody().get("effectiveOrigin");
+        assertNotNull(effectiveAfterDel);
+        assertEquals(GeoLocationService.ORIGIN_SOURCE_PREFERRED_DISTRICT, effectiveAfterDel.source());
+
+        // 5. GET 传入草稿意向商圈列表时跳过无法识别的自定义商圈，返回实际生效的意向区（与排序一致）
+        ResponseEntity<Map<String, Object>> draftPreviewResp = controller.getCommuteOrigin("南宁", null, "自定义未知商圈,青秀区");
+        assertEquals(200, draftPreviewResp.getStatusCode().value());
+        var draftEffective = (GeoLocationService.EffectiveCommuteOrigin) draftPreviewResp.getBody().get("effectiveOrigin");
+        assertNotNull(draftEffective);
+        assertEquals(GeoLocationService.ORIGIN_SOURCE_PREFERRED_DISTRICT, draftEffective.source());
+        assertEquals("青秀区", draftEffective.label());
+
+        when(configService.getConfigValue(GeoLocationService.CONFIG_KEY_COMMUTE_ORIGINS))
+                .thenThrow(new IllegalStateException("测试数据库读取失败"));
+        var unavailable = controller.getCommuteOrigin("南宁", null, null);
+        assertEquals(503, unavailable.getStatusCode().value());
+        assertEquals(Boolean.FALSE, unavailable.getBody().get("success"));
+    }
+
+    private static BossJobDataEntity distanceJob(long id, String title, String location, Double lng) {
+        BossJobDataEntity job = makeJob(id, "z" + id, "测试公司", title, "10-15K", "未投递");
+        job.setLocation(location);
+        if (lng != null) {
+            job.setLongitude(lng);
+            job.setLatitude(22.81);
+        }
+        return job;
+    }
+
+    private static RecommendationPagedResult distancePage(BossRecommendationService service, String keyword, int page,
+                                                            int size, GeoLocationService.GeoPoint origin) {
+        return service.listPlatformRecommendations("zhilian", null, "南宁", null, null, null, null, keyword,
+                false, null, "DEFAULT", false, false, false, false, "distance", page, size, null, null, null, null, null,
+                null, null, null, false, origin);
     }
 
     private static PlatformJobAdapter stubAdapter(String platform, List<BossJobDataEntity> jobs) {

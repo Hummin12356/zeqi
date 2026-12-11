@@ -68,8 +68,9 @@ dist/
 
 # Gradle cache
 .gradle/
-# 持久化浏览器用户数据（含登录态，绝对不能提交）
+# 持久化浏览器用户数据（含登录态，按内核隔离的子目录同样绝不能提交）
 browser-data/
+browser-data-*/
 # 独立应用窗口 UI profile 与本地便携运行时目录
 browser-ui-data/
 .updater/

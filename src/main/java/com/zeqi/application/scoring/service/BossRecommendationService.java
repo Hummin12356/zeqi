@@ -46,6 +46,9 @@ public class BossRecommendationService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private JobTrackService jobTrackService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private GeoLocationService geoLocationService;
+
     public void setJobTrackServiceForTesting(JobTrackService jobTrackService) {
         this.jobTrackService = jobTrackService;
     }
@@ -353,7 +356,7 @@ public class BossRecommendationService {
                 platform, deliveryStatuses, location, experience, degree, minK, maxK, keyword,
                 filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly, changedOnly,
                 freshOnly, sortBy, page, size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
-                null, null, null, false
+                null, null, null, false, null
         );
     }
 
@@ -384,11 +387,24 @@ public class BossRecommendationService {
             String recruitmentType,
             String entryType,
             String majorFilter,
-            boolean unexpiredOnly
+            boolean unexpiredOnly,
+            GeoLocationService.GeoPoint distanceOrigin
     ) {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         if (page <= 0) page = 1;
         if (size <= 0) size = 20;
+
+        String effectiveSort = (sortBy == null || sortBy.isBlank()) ? "score" : sortBy.trim().toLowerCase(Locale.ROOT);
+        boolean requestedDistanceSort = "distance".equals(effectiveSort)
+                && geoLocationService != null
+                && !ScoringModels.PLATFORM_WPIN.equals(normPlatform);
+        boolean explicitInvalidOrigin = requestedDistanceSort
+                && distanceOrigin != null
+                && !isValidDistanceOrigin(distanceOrigin);
+        if (explicitInvalidOrigin || ("distance".equals(effectiveSort) && !requestedDistanceSort)) {
+            requestedDistanceSort = false;
+            effectiveSort = "score";
+        }
 
         Long requestedTrackId = (trackId != null && trackId > 0) ? trackId : null;
         long defaultTrackId = jobTrackService != null
@@ -406,6 +422,26 @@ public class BossRecommendationService {
         PreferenceProfileDto profile = (requestedTrackId != null && jobTrackService != null)
                 ? jobTrackService.getProfileForTrack(requestedTrackId)
                 : preferenceProfileService.getOrCreateActiveProfile();
+
+        GeoLocationService.GeoPoint resolvedOriginPoint = null;
+        CommuteOriginSummaryDto resolvedOriginSummary = null;
+        if (requestedDistanceSort) {
+            if (distanceOrigin != null) {
+                resolvedOriginPoint = distanceOrigin;
+            } else {
+                GeoLocationService.EffectiveCommuteOrigin effectiveOrigin =
+                        geoLocationService.resolveEffectiveCommuteOrigin(location, profile);
+                if (effectiveOrigin != null && isValidDistanceOrigin(effectiveOrigin.toGeoPoint())) {
+                    resolvedOriginPoint = effectiveOrigin.toGeoPoint();
+                    resolvedOriginSummary = effectiveOrigin.toSummaryDto();
+                }
+            }
+        }
+        boolean distanceSort = resolvedOriginPoint != null;
+        if ("distance".equals(effectiveSort) && !distanceSort) {
+            effectiveSort = "score";
+        }
+        var geoCache = distanceSort ? geoLocationService.loadAllCache() : Map.<String, GeoLocationService.GeoCacheRecord>of();
         List<BossJobDataEntity> allJobsRaw = MarketInsightService.deduplicateByJobKey(loadPlatformJobs(normPlatform));
         Map<Long, List<String>> trackKeywords = jobTrackService != null ? jobTrackService.trackKeywordsById() : Map.of();
         List<BossJobDataEntity> scoreableJobs = allJobsRaw.stream()
@@ -711,11 +747,12 @@ public class BossRecommendationService {
                     .companyTier(job.getCompanyTier())
                     .riskFlags(BossService.parseSearchKeywords(job.getRiskFlagsJson()))
                     .build();
+            if (distanceSort) {
+                setDistance(dto, job, resolvedOriginPoint, geoCache);
+            }
             matched.add(dto);
         }
 
-        // 统一排序（默认严格按规则预筛分降序，沉降项排后；不与 AI 分混排）
-        String effectiveSort = (sortBy == null || sortBy.isBlank()) ? "score" : sortBy.trim().toLowerCase(Locale.ROOT);
         matched.sort(buildComparator(effectiveSort));
 
         // 越界页码自动夹回最后一有效页，防止忽略末页最后一条后停留在空白页
@@ -735,6 +772,8 @@ public class BossRecommendationService {
                 .page(effectivePage)
                 .size(size)
                 .sortBy(effectiveSort)
+                .hasDistanceResults(distanceSort ? !matched.isEmpty() && matched.getFirst().getDistanceKm() != null : null)
+                .distanceOrigin(resolvedOriginSummary)
                 .gradeCounts(gradeCounts)
                 .unseenCount(unseenCount)
                 .ignoredCount(ignoredCount)
@@ -1226,13 +1265,46 @@ public class BossRecommendationService {
         return set;
     }
 
+    private void setDistance(RecommendationItemDto item, BossJobDataEntity job, GeoLocationService.GeoPoint origin,
+                             Map<String, GeoLocationService.GeoCacheRecord> geoCache) {
+        if (PreScreenScoringService.isExplicitlyFullRemote(job)) {
+            item.setDistanceNotApplicable(true);
+            return;
+        }
+        GeoLocationService.ResolvedGeo geo = geoLocationService.resolveForJob(job, geoCache);
+        if (geo.hasCoordinate() && GeoLocationService.PRECISION_EXACT.equals(geo.precision())) {
+            item.setDistanceKm(straightLineKm(origin, geo));
+        }
+    }
+
+    private static boolean isValidDistanceOrigin(GeoLocationService.GeoPoint origin) {
+        return origin != null && Double.isFinite(origin.lng()) && Math.abs(origin.lng()) <= 180
+                && Double.isFinite(origin.lat()) && Math.abs(origin.lat()) <= 90;
+    }
+
+    private static double straightLineKm(GeoLocationService.GeoPoint origin, GeoLocationService.ResolvedGeo workplace) {
+        return GeoLocationService.straightLineKm(origin.lng(), origin.lat(), workplace.longitude(), workplace.latitude());
+    }
+
     private Comparator<RecommendationItemDto> buildComparator(String sortBy) {
         Comparator<RecommendationItemDto> byCreatedDesc = Comparator.comparing(
                 RecommendationItemDto::getCreatedAt,
                 Comparator.nullsLast(Comparator.reverseOrder())
         );
+        Comparator<RecommendationItemDto> byRuleScore = Comparator.comparing(RecommendationItemDto::isDemotedByUnseen)
+                .thenComparing(it -> it.getPreScreen() != null && it.getPreScreen().isVetoTriggered())
+                .thenComparing(
+                        it -> it.getPreScreen() != null ? it.getPreScreen().getTotalScore() : null,
+                        Comparator.nullsLast(Comparator.reverseOrder())
+                )
+                .thenComparing(byCreatedDesc);
 
         return switch (sortBy) {
+            case "distance" -> Comparator.comparing(
+                    RecommendationItemDto::getDistanceKm, Comparator.nullsLast(Comparator.naturalOrder())
+            ).thenComparing(byRuleScore)
+                    .thenComparing(RecommendationItemDto::getJobKey, Comparator.nullsLast(Comparator.naturalOrder()))
+                    .thenComparing(RecommendationItemDto::getId, Comparator.nullsLast(Comparator.naturalOrder()));
             case "latest" -> byCreatedDesc;
             case "freshness" -> Comparator.comparing(RecommendationItemDto::isDemotedByUnseen)
                     .thenComparing(it -> it.getPreScreen() != null && it.getPreScreen().isVetoTriggered())
@@ -1260,14 +1332,7 @@ public class BossRecommendationService {
                         .thenComparing(RecommendationItemDto::getDeadlineAt, Comparator.nullsLast(Comparator.naturalOrder()))
                         .thenComparing(byCreatedDesc);
             }
-            default -> // "score": 正常在招优先于超期沉降，非红线优先于红线，统一按 PRE_SCREEN 规则分降序
-                    Comparator.comparing(RecommendationItemDto::isDemotedByUnseen)
-                            .thenComparing(it -> it.getPreScreen() != null && it.getPreScreen().isVetoTriggered())
-                            .thenComparing(
-                                    (RecommendationItemDto it) -> it.getPreScreen() != null ? it.getPreScreen().getTotalScore() : null,
-                                    Comparator.nullsLast(Comparator.reverseOrder())
-                            )
-                            .thenComparing(byCreatedDesc);
+            default -> byRuleScore;
         };
     }
 

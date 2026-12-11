@@ -450,9 +450,24 @@ public class Job51MonitorScheduler {
                 lastNewJobCount = summary.newJobCount();
                 lastQualifiedNewJobCount = summary.qualifiedNewJobCount();
                 lastDeliveredCount = summary.deliveredCount();
+                if (summary.hitLoginExpired() && !summary.hitSecurityVerify()) {
+                    lastMessage = "51job 登录态已失效，请重新登录";
+                    if ("SCHEDULED".equalsIgnoreCase(triggerSource) && notificationRhythmService != null) {
+                        notificationRhythmService.onPlatformAlertAsync(
+                                SCORING_PLATFORM,
+                                com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,
+                                "51job 定时监控检测到登录态已失效，请打开本机择栖重新登录 51job。");
+                    }
+                    if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
+                        scheduleNext(config.getMonitorIntervalMinutes());
+                    } else {
+                        nextScanAt = null;
+                    }
+                    return;
+                }
                 if (summary.hitSecurityVerify()) {
                     pausedByRisk = true;
-                    pauseReason = "触发 51job 访问验证或登录过期，已自动暂停监控，请完成后点击「立即恢复快扫」";
+                    pauseReason = "触发 51job 访问验证，已自动暂停监控，请完成后点击「立即恢复快扫」";
                     lastMessage = pauseReason;
                     nextScanAt = null;
                     if (notificationRhythmService != null) {

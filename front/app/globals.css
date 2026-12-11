@@ -1068,3 +1068,13 @@ html[data-reduce-chart-motion="true"] .zeqi-bar-fill,
 html[data-reduce-chart-motion="true"] .zeqi-row-reveal {
   transition: none !important;
 }
+
+/* 原生顶层弹窗滚动隔离（遵循现代 Web 模态层约束） */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}

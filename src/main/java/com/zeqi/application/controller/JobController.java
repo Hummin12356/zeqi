@@ -516,11 +516,9 @@ public class JobController {
     public ResponseEntity<Map<String, Object>> logout51job() {
         Map<String, Object> response = new HashMap<>();
         try {
-            cookieService.clearCookieByPlatform("51job", "manual logout");
-            try { playwrightManager.clear51jobCookies(); } catch (Exception e) { log.warn("清理51job上下文Cookie异常: {}", e.getMessage()); }
-            playwrightManager.setLoginStatus("51job", false);
+            playwrightManager.logout("51job");
             response.put("success", true);
-            response.put("message", "51job已退出登录，数据库Cookie和上下文Cookie均已清理");
+            response.put("message", "51job 已退出登录并清除本机登录状态");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("退出登录失败", e);

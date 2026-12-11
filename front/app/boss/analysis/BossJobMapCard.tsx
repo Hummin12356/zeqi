@@ -1,6 +1,6 @@
 "use client"
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import type LType from "leaflet"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -8,6 +8,14 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { API_BASE } from "@/lib/api"
+import {
+  clearCommuteOrigin,
+  normalizeCityKey,
+  pickSavedOriginForCity,
+  saveCommuteOriginByAddress,
+  saveCommuteOriginByCoords,
+  useCommuteOriginStore,
+} from "@/lib/commute-origin"
 import { isImeSafeEnter } from "@/lib/utils"
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from "@/lib/platforms"
 import {
@@ -75,15 +83,6 @@ export type GeoMapData = {
   points: MapJobPoint[]
 }
 
-interface CommuteOrigin {
-  lng: number
-  lat: number
-  label: string
-  precision?: string
-  query?: string
-  queryCity?: string
-}
-
 function mapPointKey(point: MapJobPoint, fallbackPlatform: PlatformId | "all") {
   return `${normalizePlatformId(point.platform ?? fallbackPlatform)}:${point.id}`
 }
@@ -109,13 +108,13 @@ interface MapCluster {
 interface BossJobMapCardProps {
   platform?: PlatformId | "all"
   geoMap?: GeoMapData | null
+  activeLocationFilter?: string
   loading?: boolean
   onGeoBackfilled?: () => void
   onOpenJobDetail?: (jobId: number, platform?: PlatformId) => void
   onNavigateToJobs?: (preset: { location?: string; keyword?: string; grades?: string[] }) => void
 }
 
-const ORIGIN_STORAGE_KEY = "boss_map_commute_origin_v1"
 
 const GRADE_PRIORITY: Record<string, number> = { S: 5, A: 4, B: 3, C: 2, D: 1 }
 
@@ -349,6 +348,7 @@ function buildHubRankings(points: MapJobPoint[]): MapCluster[] {
 const BossJobMapCard = memo(function BossJobMapCard({
   platform = "boss",
   geoMap,
+  activeLocationFilter,
   loading = false,
   onGeoBackfilled,
   onOpenJobDetail,
@@ -373,40 +373,26 @@ const BossJobMapCard = memo(function BossJobMapCard({
   const [backfilling, setBackfilling] = useState(false)
   const [backfillNotice, setBackfillNotice] = useState<{ success: boolean; text: string } | null>(null)
 
-  // 常驻地通勤圈状态（0-Key 支持图上点选，有 Key 支持任意地址搜索）
-  const [commuteOrigin, setCommuteOrigin] = useState<CommuteOrigin | null>(null)
+  // 常驻地通勤圈状态（SQLite 全平台统一持久化；优先与当前筛选城市对齐避免跨城覆盖原城常驻点）
+  const mapCityHint = useMemo(
+    () => normalizeCityKey(activeLocationFilter) || normalizeCityKey(geoMap?.homeCity),
+    [activeLocationFilter, geoMap?.homeCity]
+  )
+  const commuteStore = useCommuteOriginStore()
+  const commuteOrigin = useMemo(
+    () => pickSavedOriginForCity(commuteStore, mapCityHint, !mapCityHint),
+    [commuteStore, mapCityHint]
+  )
   const [showOriginPanel, setShowOriginPanel] = useState(false)
   const [originInput, setOriginInput] = useState("")
-  const [resolvingOrigin, setResolvingOrigin] = useState(false)
+  const [originPending, setOriginPending] = useState<"resolve" | "pick" | "clear" | null>(null)
   const [originTip, setOriginTip] = useState<string | null>(null)
   const [pickingOnMap, setPickingOnMap] = useState(false)
   const [showCommuteRings, setShowCommuteRings] = useState(true)
 
-  // 从 localStorage 恢复常驻参考点
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem(ORIGIN_STORAGE_KEY)
-      if (raw) {
-        const parsed = JSON.parse(raw)
-        if (parsed && typeof parsed.lng === "number" && typeof parsed.lat === "number") {
-          setCommuteOrigin(parsed)
-          setOriginInput(parsed.label || "")
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }, [])
-
-  const saveCommuteOrigin = useCallback((origin: CommuteOrigin | null) => {
-    setCommuteOrigin(origin)
-    try {
-      if (origin) localStorage.setItem(ORIGIN_STORAGE_KEY, JSON.stringify(origin))
-      else localStorage.removeItem(ORIGIN_STORAGE_KEY)
-    } catch {
-      // ignore
-    }
-  }, [])
+    setOriginInput(commuteOrigin?.query || commuteOrigin?.label || "")
+  }, [commuteOrigin?.query, commuteOrigin?.label, mapCityHint])
 
   // 过滤地图内点位
   const filteredPoints = useMemo(() => {
@@ -511,33 +497,55 @@ const BossJobMapCard = memo(function BossJobMapCard({
       container.style.cursor = ""
     }
     const handleClick = (e: LType.LeafletMouseEvent) => {
-      if (!pickingOnMap) return
-      const nextOrigin: CommuteOrigin = {
-        lng: Math.round(e.latlng.lng * 1e6) / 1e6,
-        lat: Math.round(e.latlng.lat * 1e6) / 1e6,
-        label: `自选常驻点 (${e.latlng.lat.toFixed(3)}, ${e.latlng.lng.toFixed(3)})`,
-        precision: "EXACT",
-      }
-      saveCommuteOrigin(nextOrigin)
-      setOriginInput(nextOrigin.label)
-      setShowCommuteRings(true)
+      if (!pickingOnMap || originPending || loading) return
+      const lng = Math.round(e.latlng.lng * 1e6) / 1e6
+      const lat = Math.round(e.latlng.lat * 1e6) / 1e6
+      const label = `自选常驻点 (${lat.toFixed(3)}, ${lng.toFixed(3)})`
       setPickingOnMap(false)
-      setOriginTip("已在地图上标定常驻参考点，并自动开启 3 / 5 / 10km 通勤参考圈")
+      setOriginPending("pick")
+      void saveCommuteOriginByCoords({
+        city: mapCityHint,
+        lng,
+        lat,
+        label,
+        query: label,
+        precision: "EXACT",
+        source: "MAP_PICK",
+      }).then((res) => {
+        if (res.success) {
+          setShowCommuteRings(true)
+          setOriginTip("已保存常驻参考点并同步全部国内平台，已开启 3 / 5 / 10km 通勤参考圈")
+        } else {
+          setOriginTip(res.message || "保存地图常驻点失败，请重试")
+        }
+      }).finally(() => setOriginPending(null))
     }
     map.on("click", handleClick)
     return () => {
       map.off("click", handleClick)
       container.style.cursor = ""
     }
-  }, [mapReady, pickingOnMap, saveCommuteOrigin])
+  }, [mapReady, pickingOnMap, mapCityHint, loading, originPending])
 
   // 样本集变化时自动 fitBounds 居中（用户手动缩放时绝不打断）
+  const mapCenterLat = geoMap?.centerLat
+  const mapCenterLng = geoMap?.centerLng
   useEffect(() => {
     const map = mapRef.current
     const L = leafletRef.current
     if (!map || !L || !mapReady) return
 
     const located = filteredPoints.filter((p) => p.longitude != null && p.latitude != null)
+    if (located.length === 0) {
+      if (mapCenterLat != null && mapCenterLng != null) {
+        const sig = `center:${mapCenterLat},${mapCenterLng}`
+        if (sig !== lastBoundsSigRef.current) {
+          lastBoundsSigRef.current = sig
+          map.setView([mapCenterLat, mapCenterLng], 12, { animate: false })
+        }
+      }
+      return
+    }
     const sig = located.map((p) => `${mapPointKey(p, platform)}:${p.longitude?.toFixed(4)},${p.latitude?.toFixed(4)}`).join("|")
     if (!sig || sig === lastBoundsSigRef.current) return
     lastBoundsSigRef.current = sig
@@ -551,7 +559,7 @@ const BossJobMapCard = memo(function BossJobMapCard({
         map.fitBounds(bounds, { padding: [46, 46], maxZoom: 15, animate: false })
       }
     }
-  }, [filteredPoints, mapReady, platform])
+  }, [filteredPoints, mapReady, platform, mapCenterLat, mapCenterLng])
 
   // 绘制点位聚合 / 热力分布图层（就地刷新 LayerGroup，零闪烁）
   useEffect(() => {
@@ -664,7 +672,7 @@ const BossJobMapCard = memo(function BossJobMapCard({
       })
 
       const distLine = commuteOrigin
-        ? `<div style="margin-top:2px;color:#0284c7;">距常驻点约 ${haversineKm(commuteOrigin.lat, commuteOrigin.lng, c.lat, c.lng).toFixed(1)} km</div>`
+        ? `<div style="margin-top:2px;color:#0284c7;">距常驻点约 <span class="privacy-mask" style="display:inline-block;">${haversineKm(commuteOrigin.lat, commuteOrigin.lng, c.lat, c.lng).toFixed(1)} km</span></div>`
         : ""
       marker.bindTooltip(
         `<div style="font-size:11.5px;line-height:1.45;">
@@ -739,7 +747,7 @@ const BossJobMapCard = memo(function BossJobMapCard({
       `,
     })
     L.marker([commuteOrigin.lat, commuteOrigin.lng], { icon: pinIcon, zIndexOffset: 900 })
-      .bindTooltip(`常驻参考点：${escapeHtml(commuteOrigin.label)}`, { direction: "top", offset: [0, -14] })
+      .bindTooltip(`常驻参考点：<span class="privacy-mask" style="display:inline-block;">${escapeHtml(commuteOrigin.label)}</span>`, { direction: "top", offset: [0, -14] })
       .addTo(layer)
   }, [commuteOrigin, showCommuteRings, mapReady])
 
@@ -797,36 +805,22 @@ const BossJobMapCard = memo(function BossJobMapCard({
 
   const handleResolveOrigin = async () => {
     const q = originInput.trim()
-    if (!q) return
+    if (!q || originPending || pickingOnMap) return
     try {
-      setResolvingOrigin(true)
+      setOriginPending("resolve")
       setOriginTip(null)
-      const resp = await fetch(`${API_BASE}/api/scoring/${platform}/geo/origin`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ address: q, city: geoMap?.homeCity || "" }),
-      })
-      const result = await resp.json().catch(() => ({}))
-      if (result.success && typeof result.longitude === "number" && typeof result.latitude === "number") {
-        const next: CommuteOrigin = {
-          lng: result.longitude,
-          lat: result.latitude,
-          label: result.label || q,
-          query: q,
-          queryCity: geoMap?.homeCity || "",
-          precision: result.precision,
-        }
-        saveCommuteOrigin(next)
+      const result = await saveCommuteOriginByAddress(q, mapCityHint)
+      if (result.success && result.saved) {
         setShowCommuteRings(true)
-        setOriginTip(result.message || "常驻参考点定位成功")
-        mapRef.current?.flyTo([next.lat, next.lng], 13, { duration: 0.5 })
+        setOriginTip(result.message || "常驻参考点定位成功，已同步至求职意向与全部国内平台")
+        mapRef.current?.flyTo([result.saved.lat, result.saved.lng], 13, { duration: 0.5 })
       } else {
         setOriginTip(result.message || "未解析到坐标，可直接点击「图上选点」")
       }
     } catch {
       setOriginTip("请求后端定位接口失败")
     } finally {
-      setResolvingOrigin(false)
+      setOriginPending(null)
     }
   }
 
@@ -893,10 +887,12 @@ const BossJobMapCard = memo(function BossJobMapCard({
               </Tooltip>
             )}
             <Button
+              id={`commute-origin-${platform}`}
               type="button"
               size="sm"
               variant={showOriginPanel || commuteOrigin ? "secondary" : "outline"}
               onClick={() => setShowOriginPanel((v) => !v)}
+              aria-expanded={showOriginPanel}
               className="h-7 px-2.5 text-xs"
             >
               <Navigation className="mr-1 h-3.5 w-3.5 text-rose-500" />
@@ -997,22 +993,23 @@ const BossJobMapCard = memo(function BossJobMapCard({
                   if (isImeSafeEnter(e)) handleResolveOrigin()
                 }}
                 placeholder={amapConfigured ? "输入小区/地铁站/商圈（如 青秀万达、南宁东站）" : "输入行政区（如 青秀区），或点击右侧「图上选点」"}
-                className="h-7 flex-1 min-w-[200px] text-xs bg-white dark:bg-blacksection"
+                className="h-7 flex-1 min-w-[200px] text-xs bg-white dark:bg-blacksection privacy-mask"
               />
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={resolvingOrigin || !originInput.trim()}
+                disabled={originPending !== null || pickingOnMap || !originInput.trim()}
                 onClick={handleResolveOrigin}
                 className="h-7 px-2.5 text-xs"
               >
-                {resolvingOrigin ? "定位中..." : "地址定位"}
+                {originPending === "resolve" ? "定位中..." : "地址定位"}
               </Button>
               <Button
                 type="button"
                 size="sm"
                 variant={pickingOnMap ? "default" : "outline"}
+                disabled={originPending !== null || loading}
                 onClick={() => {
                   setPickingOnMap((v) => !v)
                   setOriginTip(pickingOnMap ? null : "请在下方地图上直接点击你的居住地或地铁站位置（0-Key 可用）")
@@ -1020,7 +1017,7 @@ const BossJobMapCard = memo(function BossJobMapCard({
                 className={`h-7 px-2.5 text-xs ${pickingOnMap ? "bg-rose-600 hover:bg-rose-700 text-white" : ""}`}
               >
                 <Target className="mr-1 h-3.5 w-3.5" />
-                {pickingOnMap ? "点击地图落点中..." : "图上选点"}
+                {originPending === "pick" ? "保存中..." : pickingOnMap ? "点击地图落点中..." : "图上选点"}
               </Button>
               {commuteOrigin && (
                 <>
@@ -1035,27 +1032,24 @@ const BossJobMapCard = memo(function BossJobMapCard({
                   </label>
                   <button
                     type="button"
+                    disabled={originPending !== null || pickingOnMap}
                     onClick={async () => {
+                      setOriginPending("clear")
                       try {
-                        const res = await fetch(API_BASE + `/api/scoring/${platform}/geo/origin/clear`, {
-                          method: "POST",
-                          headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({
-                            address: commuteOrigin.query || commuteOrigin.label,
-                            city: commuteOrigin.queryCity ?? geoMap?.homeCity ?? "",
-                          }),
-                        })
-                        if (!res.ok) throw new Error("清除缓存失败")
-                        saveCommuteOrigin(null)
-                        setOriginInput("")
-                        setOriginTip(null)
-                      } catch {
-                        setOriginTip("清除通勤点缓存失败，请重试。")
+                        const res = await clearCommuteOrigin(commuteOrigin.city ?? mapCityHint)
+                        if (res.success) {
+                          setOriginInput("")
+                          setOriginTip("已清除手动常驻点，岗位列表将自动回退意向区或城市中心估算")
+                        } else {
+                          setOriginTip(res.message || "清除常驻点失败，请重试。")
+                        }
+                      } finally {
+                        setOriginPending(null)
                       }
                     }}
-                    className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground hover:text-rose-600"
+                    className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground hover:text-rose-600 disabled:opacity-50"
                   >
-                    <X className="h-3 w-3" /> 清除
+                    <X className="h-3 w-3" /> {originPending === "clear" ? "清除中..." : "清除"}
                   </button>
                 </>
               )}
@@ -1177,7 +1171,7 @@ const BossJobMapCard = memo(function BossJobMapCard({
                         {activeCluster.points.length} 岗 · 均薪 {activeCluster.avgSalaryK != null ? `${activeCluster.avgSalaryK}K` : "面议"} · S/A {activeCluster.saCount} 岗
                         {commuteOrigin && (
                           <span className="text-blue-600 dark:text-blue-400">
-                            {" "}· 距你 {haversineKm(commuteOrigin.lat, commuteOrigin.lng, activeCluster.lat, activeCluster.lng).toFixed(1)}km
+                            {" "}· 距你 <span className="privacy-mask">{haversineKm(commuteOrigin.lat, commuteOrigin.lng, activeCluster.lat, activeCluster.lng).toFixed(1)}km</span>
                           </span>
                         )}
                       </div>
@@ -1295,7 +1289,9 @@ const BossJobMapCard = memo(function BossJobMapCard({
                             <span className="truncate">
                               {hub.district}
                               {hub.exactCount === 0 ? " · 区估" : ""}
-                              {distKm != null ? ` · 距${distKm.toFixed(1)}km` : ""}
+                              {distKm != null && (
+                                <> · 距<span className="privacy-mask">{distKm.toFixed(1)}km</span></>
+                              )}
                             </span>
                             <span className="shrink-0 tabular-nums flex items-center gap-1.5">
                               <span>{hub.avgSalaryK != null ? `均${hub.avgSalaryK}K` : "面议"}</span>

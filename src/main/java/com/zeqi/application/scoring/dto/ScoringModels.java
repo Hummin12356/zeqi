@@ -329,6 +329,8 @@ public final class ScoringModels {
         private Double parsedSalaryMedianK;
         private String location;
         private String district;
+        private Double distanceKm;
+        private Boolean distanceNotApplicable;
         private String experience;
         private String degree;
         private String hrName;
@@ -444,12 +446,27 @@ public final class ScoringModels {
     @Builder
     @NoArgsConstructor
     @AllArgsConstructor
+    public static class CommuteOriginSummaryDto {
+        private String city;
+        private String label;
+        private String query;
+        private String precision;   // EXACT / DISTRICT_ESTIMATE / CITY_ESTIMATE
+        private String source;      // USER_MANUAL / MAP_PICK / PREFERRED_DISTRICT / HOME_CITY
+        private boolean estimated;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
     public static class RecommendationPagedResult {
         private List<RecommendationItemDto> items;
         private long total;
         private int page;
         private int size;
         private String sortBy;
+        private Boolean hasDistanceResults;
+        private CommuteOriginSummaryDto distanceOrigin;
         private Map<String, Long> gradeCounts;
         private long unseenCount;
         private long ignoredCount;

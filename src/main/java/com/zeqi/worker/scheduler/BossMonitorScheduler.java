@@ -226,8 +226,8 @@ public class BossMonitorScheduler {
         if (!playwrightManager.ensureLoggedInOrWake("boss")) {
             resp.put("success", false);
             resp.put("message", playwrightManager.isPlatformReady("boss")
-                    ? "本地 Boss 登录态已失效，已在受控浏览器打开登录页，请扫码后重试"
-                    : "请先在浏览器中登录 Boss直聘");
+                    ? "Boss 登录已失效，请点击「去登录 Boss」，扫码后重试"
+                    : "请先点击「去登录 Boss」扫码登录");
             return resp;
         }
         pausedByRisk = false;
@@ -474,6 +474,18 @@ public class BossMonitorScheduler {
                     pauseReason = "触发 Boss 安全验证，已自动暂停监控，请完成滑块验证后点击「立即扫描」或重新保存配置恢复";
                     lastMessage = pauseReason;
                     nextScanAt = null;
+                    return;
+                }
+                if (summary.hitLoginExpired()) {
+                    lastMessage = "Boss直聘登录态已失效，请重新扫码登录";
+                    if ("SCHEDULED".equalsIgnoreCase(triggerSource)) {
+                        maybeSendOfflineAlert();
+                    }
+                    if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
+                        scheduleNext(config.getMonitorIntervalMinutes());
+                    } else {
+                        nextScanAt = null;
+                    }
                     return;
                 }
                 lastMessage = String.format("扫描 %d 条，新发现 %d 条（符合 %d 条），打招呼 %d 条",

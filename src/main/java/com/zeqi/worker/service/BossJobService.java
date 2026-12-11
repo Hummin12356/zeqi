@@ -359,13 +359,14 @@ public class BossJobService implements JobPlatformService {
                 boss.setProgressCallback(bossCallback);
                 boss.setShouldStopCallback(this::shouldStop);
                 boss.prepare();
-                summary = playwrightManager.callOnPlaywright(() -> boss.executeWithSummary(securityVerifyHitsInRun));
+                summary = playwrightManager.callTrackingLoginExpiry(PLATFORM,
+                    () -> boss.executeWithSummary(securityVerifyHitsInRun), Boss.RunSummary::hitLoginExpired);
             } else {
                 Map<Long, Integer> detailBudgets = allocateTrackDetailBudgets(executionTracks, effectivePerRunDetail);
                 List<JobTrackEntity> tracksWithDetailBudget = new ArrayList<>();
                 int totalScanned = 0, totalNew = 0, totalQualified = 0, totalDelivered = 0;
                 int totalListRefreshed = 0, totalDetailClicked = 0, totalChanges = 0;
-                boolean anyRisk = false, anyDailyLimit = false, anyResult = false;
+                boolean anyRisk = false, anyLoginExpired = false, anyDailyLimit = false, anyResult = false;
                 Boss.DetailBudgetCap detailBudgetCap = Boss.DetailBudgetCap.NONE;
                 List<Boss.NewJobDigest> allQualifiedDigests = new ArrayList<>();
                 List<Long> allNewIds = new ArrayList<>();
@@ -425,7 +426,8 @@ public class BossJobService implements JobPlatformService {
                     boss.setShouldStopCallback(this::shouldStop);
                     boss.prepare();
 
-                    Boss.RunSummary sub = playwrightManager.callOnPlaywright(() -> boss.executeWithSummary(securityVerifyHitsInRun));
+                    Boss.RunSummary sub = playwrightManager.callTrackingLoginExpiry(PLATFORM,
+                            () -> boss.executeWithSummary(securityVerifyHitsInRun), Boss.RunSummary::hitLoginExpired);
                     executedTracks.add(track);
                     // 无详情配额的轨道仍执行快扫，下轮优先获得完整的首卡点击预算。
                     if (trackDetailLimit == 0) {
@@ -445,12 +447,17 @@ public class BossJobService implements JobPlatformService {
                         totalDetailClicked += sub.detailClickedCount();
                         totalChanges += sub.changeDetectedCount();
                         anyRisk |= sub.hitSecurityVerify();
+                        anyLoginExpired |= sub.hitLoginExpired();
                         anyDailyLimit |= sub.hitDailyLimit();
                         detailBudgetCap = detailBudgetCap.merge(sub.detailBudgetCap());
                         if (sub.qualifiedNewJobs() != null) allQualifiedDigests.addAll(sub.qualifiedNewJobs());
                         if (sub.newJobIds() != null && !sub.newJobIds().isEmpty()) {
                             allNewIds.addAll(sub.newJobIds());
                             trackNewJobs.put(track.getId(), new ArrayList<>(sub.newJobIds()));
+                        }
+                        if (sub.hitLoginExpired() && !sub.hitSecurityVerify()) {
+                            cb.accept(JobProgressMessage.warning(PLATFORM, prefix + "Boss 登录态已失效，立即中止后续岗位轮转"));
+                            break;
                         }
                         if (sub.hitSecurityVerify()) {
                             cb.accept(JobProgressMessage.warning(PLATFORM, prefix + "触发安全验证，立即中止后续岗位轮转"));
@@ -473,11 +480,13 @@ public class BossJobService implements JobPlatformService {
                         mode, totalScanned, totalNew, totalQualified, totalDelivered,
                         anyRisk, anyDailyLimit, allQualifiedDigests,
                         totalListRefreshed, totalDetailClicked, totalChanges, allNewIds, Map.copyOf(trackNewJobs)
-                ).withDetailBudgetCap(detailBudgetCap) : null;
+                ).withDetailBudgetCap(detailBudgetCap).withLoginExpired(anyLoginExpired) : null;
             }
             boolean wasStopped = shouldStop();
             if (summary != null && summary.hitSecurityVerify()) {
                 platformRiskCooldown.recordPause(PLATFORM, Instant.now());
+            } else if (summary != null && !summary.hitLoginExpired()) {
+                playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed");
             }
 
             if (summary != null && summary.deliveredCount() > 0 && applicationTrackerServiceProvider != null) {
@@ -537,7 +546,11 @@ public class BossJobService implements JobPlatformService {
                                 .map(com.zeqi.application.scoring.entity.JobTrackEntity::getName)
                                 .collect(java.util.stream.Collectors.joining(" / "));
                 String trackParen = trackScopeLabel.isEmpty() ? "" : "（岗位：" + trackScopeLabel + "）";
-                if (summary.hitSecurityVerify()) {
+                if (summary.hitLoginExpired() && !summary.hitSecurityVerify()) {
+                    runStatus = "LOGIN_EXPIRED";
+                    doneText = String.format("%s中止%s：Boss 直聘登录态已失效，请重新扫码登录后重试（已扫 %d 条，新发现 %d 条）",
+                            modeLabel, trackParen, summary.scannedCount(), summary.newJobCount());
+                } else if (summary.hitSecurityVerify()) {
                     runStatus = "RISK_PAUSED";
                     doneText = String.format("%s遇安全验证暂停%s：已扫 %d 条，新发现 %d 条",
                             modeLabel, trackParen, summary.scannedCount(), summary.newJobCount());
@@ -587,6 +600,9 @@ public class BossJobService implements JobPlatformService {
                         summary.deliveredCount(),
                         doneText
                 ));
+                if ("LOGIN_EXPIRED".equals(runStatus)) {
+                    cb.accept(JobProgressMessage.loginExpired(PLATFORM, doneText));
+                }
             } else {
                 String failMsg = modeLabel + "未返回结果（可能未登录或被跳过）";
                 recordRunHistory(new RunHistoryItem(
@@ -747,9 +763,9 @@ public class BossJobService implements JobPlatformService {
             boss.setShouldStopCallback(this::shouldStop);
             boss.prepare();
 
-            Boss.SingleDeliverResult delivery = playwrightManager.callOnPlaywright(
+            Boss.SingleDeliverResult delivery = playwrightManager.callTrackingLoginExpiry(PLATFORM,
                     () -> boss.deliverSingleJobWithResult(entity, sanitizedCustom, sendImgResume, allowRepeatChat,
-                            resumeId, trackId, expectedResume));
+                            resumeId, trackId, expectedResume), resultValue -> resultValue.block().loginExpired());
             boolean ok = delivery.success();
             if (ok && applicationTrackerServiceProvider != null) {
                 try {

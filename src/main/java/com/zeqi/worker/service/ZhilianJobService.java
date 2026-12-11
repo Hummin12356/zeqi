@@ -291,10 +291,11 @@ public class ZhilianJobService implements JobPlatformService {
                 zhilian.setProgressCallback(zhilianCallback);
                 zhilian.setShouldStopCallback(this::shouldStop);
                 zhilian.prepare();
-                summary = playwrightManager.callOnPlaywright(() -> zhilian.execute(mode, requestedAutoDeliver));
+                summary = playwrightManager.callTrackingLoginExpiry(PLATFORM,
+                    () -> zhilian.execute(mode, requestedAutoDeliver), ZhiLian.RunSummary::hitLoginExpired);
             } else {
                 int scanned = 0, newJobs = 0, qualified = 0, delivered = 0, listRef = 0, detailClk = 0, changes = 0;
-                boolean hitRisk = false, hitLimit = false, stopped = false, anyRes = false;
+                boolean hitRisk = false, hitLoginExpired = false, hitLimit = false, stopped = false, anyRes = false;
                 List<Long> allNewIds = new ArrayList<>();
 
                 for (int idx = 0; idx < executionTracks.size(); idx++) {
@@ -336,7 +337,8 @@ public class ZhilianJobService implements JobPlatformService {
                     zhilian.setShouldStopCallback(this::shouldStop);
                     zhilian.prepare();
 
-                    ZhiLian.RunSummary sub = playwrightManager.callOnPlaywright(() -> zhilian.execute(mode, requestedAutoDeliver));
+                    ZhiLian.RunSummary sub = playwrightManager.callTrackingLoginExpiry(PLATFORM,
+                            () -> zhilian.execute(mode, requestedAutoDeliver), ZhiLian.RunSummary::hitLoginExpired);
                     executedTracks.add(track);
                     try { trackSvc.markTrackRunCompleted(track.getId()); } catch (Exception ignore) {}
                     if (sub != null) {
@@ -349,22 +351,25 @@ public class ZhilianJobService implements JobPlatformService {
                         detailClk += sub.detailClickedCount();
                         changes += sub.changeDetectedCount();
                         hitRisk |= sub.hitSecurityVerify();
+                        hitLoginExpired |= sub.hitLoginExpired();
                         hitLimit |= sub.hitDailyLimit();
                         stopped |= sub.stoppedByUser();
                         if (sub.newJobIds() != null && !sub.newJobIds().isEmpty()) {
                             allNewIds.addAll(sub.newJobIds());
                             trackNewJobs.put(track.getId(), new ArrayList<>(sub.newJobIds()));
                         }
-                        if (sub.hitSecurityVerify() || sub.stoppedByUser()) break;
+                        if (sub.hitSecurityVerify() || sub.hitLoginExpired() || sub.stoppedByUser()) break;
                     }
                     if (idx + 1 < executionTracks.size() && !shouldStop()) {
                         try { Thread.sleep(2500L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
                     }
                 }
-                summary = anyRes ? new ZhiLian.RunSummary(scanned, newJobs, qualified, delivered, listRef, detailClk, changes, hitRisk, hitLimit, stopped, allNewIds, Map.copyOf(trackNewJobs)) : null;
+                summary = anyRes ? new ZhiLian.RunSummary(scanned, newJobs, qualified, delivered, listRef, detailClk, changes, hitRisk, hitLimit, stopped, allNewIds, Map.copyOf(trackNewJobs), hitLoginExpired) : null;
             }
             if (summary != null && summary.hitSecurityVerify()) {
                 platformRiskCooldown.recordPause(PLATFORM, Instant.now());
+            } else if (summary != null && !summary.hitLoginExpired()) {
+                playwrightManager.trySyncRotatedCookies(PLATFORM, "scan completed");
             }
 
             // 扫描后按执行轨道自动刷新智联 10 维规则预筛评分
@@ -394,7 +399,11 @@ public class ZhilianJobService implements JobPlatformService {
                                 .map(com.zeqi.application.scoring.entity.JobTrackEntity::getName)
                                 .collect(java.util.stream.Collectors.joining(" / "));
                 String trackParen = trackScopeLabel.isEmpty() ? "" : "（岗位：" + trackScopeLabel + "）";
-                if (summary.hitSecurityVerify()) {
+                if (summary.hitLoginExpired() && !summary.hitSecurityVerify()) {
+                    runStatus = "LOGIN_EXPIRED";
+                    doneText = String.format("%s中止%s：智联招聘登录态已失效，请重新登录后重试（已扫 %d，新岗 %d，投递 %d）",
+                            modeLabel, trackParen, summary.scannedCount(), summary.newJobCount(), summary.deliveredCount());
+                } else if (summary.hitSecurityVerify()) {
                     runStatus = "RISK_PAUSED";
                     doneText = String.format("%s遇安全验证暂停%s：已扫 %d，新岗 %d，投递 %d",
                             modeLabel, trackParen, summary.scannedCount(), summary.newJobCount(), summary.deliveredCount());
@@ -431,6 +440,9 @@ public class ZhilianJobService implements JobPlatformService {
                         summary.deliveredCount(),
                         doneText
                 ));
+                if ("LOGIN_EXPIRED".equals(runStatus)) {
+                    cb.accept(JobProgressMessage.loginExpired(PLATFORM, doneText));
+                }
             } else {
                 recordRunHistory(new BossJobService.RunHistoryItem(
                         mode.name(),
@@ -548,18 +560,24 @@ public class ZhilianJobService implements JobPlatformService {
             zhilian.setShouldStopCallback(this::shouldStop);
             zhilian.prepare();
 
-            ZhiLian.SingleDeliverResult deliverRes = playwrightManager.callOnPlaywright(
-                    () -> zhilian.deliverSingleJob(entity));
+            ZhiLian.SingleDeliverResult deliverRes = playwrightManager.callTrackingLoginExpiry(PLATFORM,
+                    () -> zhilian.deliverSingleJob(entity), delivery -> delivery.block().loginExpired());
 
             boolean ok = deliverRes != null && deliverRes.success();
+            boolean alreadyApplied = ok && deliverRes.alreadyApplied();
             if (ok && applicationTrackerServiceProvider != null) {
                 try {
                     ApplicationTrackerService trackerSvc = applicationTrackerServiceProvider.getIfAvailable();
                     if (trackerSvc != null) {
                         ZhilianJobDataEntity refreshed = zhilianService.getZhilianJobById(jobId);
-                        var canonical = ZhilianPlatformJobAdapter.toCanonical(refreshed != null ? refreshed : entity);
+                        ZhilianJobDataEntity current = refreshed != null ? refreshed : entity;
+                        var canonical = ZhilianPlatformJobAdapter.toCanonical(current);
                         if (canonical != null) {
-                            trackerSvc.ensureAppliedForJob(PLATFORM, canonical.toScoringView());
+                            if (alreadyApplied) {
+                                trackerSvc.ensureAppliedForJob(PLATFORM, canonical.toScoringView(), current.getDeliveredAt());
+                            } else {
+                                trackerSvc.ensureAppliedForJob(PLATFORM, canonical.toScoringView());
+                            }
                         }
                     }
                 } catch (Exception ex) {
@@ -568,7 +586,9 @@ public class ZhilianJobService implements JobPlatformService {
             }
 
             result.put("success", ok);
-            result.put("loginExpired", deliverRes != null && deliverRes.block().loginExpired());
+            result.put("alreadyApplied", alreadyApplied);
+            boolean loginExpired = deliverRes != null && deliverRes.block().loginExpired();
+            result.put("loginExpired", loginExpired);
             result.put("riskPaused", deliverRes != null && deliverRes.block().riskPaused());
             result.put("unconfirmed", deliverRes != null && "待核对".equals(deliverRes.deliveryStatus()));
             result.put("deliveryStatus", deliverRes != null ? deliverRes.deliveryStatus() : "投递失败");

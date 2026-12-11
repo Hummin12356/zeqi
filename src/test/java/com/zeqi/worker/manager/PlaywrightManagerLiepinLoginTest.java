@@ -117,16 +117,22 @@ class PlaywrightManagerLiepinLoginTest {
         when(page.locator(anyString())).thenReturn(empty);
         mgr.setLiepinPageForTest(page);
 
-        // Java 端缓存仍停在登录页，但浏览器实时 URL 已跳转到个人中心域 -> 必须及时识别为已登录
-        when(page.url()).thenReturn("https://passport.liepin.com/account/v1/login");
-        when(page.evaluate("() => window.location.href")).thenReturn("https://c.liepin.com/");
-        assertTrue(mgr.checkIfLiepinLoggedIn(), "实时 window.location.href 已进入个人中心域时应识别为已登录");
+        // 等待事件派发（waitForTimeout(10)）后实时 URL 已进入个人中心域 -> 识别为已登录且绝不调用无超时 page.evaluate
+        java.util.concurrent.atomic.AtomicReference<String> liveUrl =
+                new java.util.concurrent.atomic.AtomicReference<>("https://passport.liepin.com/account/v1/login");
+        when(page.url()).thenAnswer(inv -> liveUrl.get());
+        doAnswer(inv -> {
+            liveUrl.set("https://c.liepin.com/");
+            return null;
+        }).when(page).waitForTimeout(10);
+        assertTrue(mgr.checkIfLiepinLoggedIn(), "事件派发后已进入个人中心域时应识别为已登录");
+        verify(page, never()).evaluate(anyString());
 
-        // 已登录态下页面导航切换瞬间 evaluate 抛异常 -> 判 UNKNOWN，绝不误判掉线
+        // 已登录态下页面导航切换瞬间 waitForTimeout 抛异常 -> 判 UNKNOWN，绝不误判掉线
         mgr.setLoginStatus("liepin", true);
-        when(page.evaluate("() => window.location.href")).thenThrow(new RuntimeException("Execution context was destroyed"));
+        doThrow(new RuntimeException("Execution context was destroyed")).when(page).waitForTimeout(10);
         ReflectionTestUtils.invokeMethod(mgr, "checkLiepinLoginStatus", page);
-        assertTrue(mgr.isLoggedIn("liepin"), "导航中求值失败应判 UNKNOWN 并保留已登录状态");
+        assertTrue(mgr.isLoggedIn("liepin"), "导航中探测失败应判 UNKNOWN 并保留已登录状态");
     }
 
     @Test
@@ -201,7 +207,7 @@ class PlaywrightManagerLiepinLoginTest {
 
         BrowserContext ctx = mock(BrowserContext.class);
         pm.setContextForTest(ctx);
-        pm.clearLiepinCookies();
+        pm.logout("liepin");
 
         ArgumentCaptor<BrowserContext.ClearCookiesOptions> captor =
                 ArgumentCaptor.forClass(BrowserContext.ClearCookiesOptions.class);

@@ -69,8 +69,26 @@ public class Liepin {
             boolean hitDailyLimit,
             boolean stoppedByUser,
             List<Long> newJobIds,
-            Map<Long, List<Long>> newJobIdsByTrack
+            Map<Long, List<Long>> newJobIdsByTrack,
+            boolean hitLoginExpired
     ) {
+        public RunSummary(
+                int scannedCount,
+                int newJobCount,
+                int qualifiedNewJobCount,
+                int deliveredCount,
+                int listRefreshedCount,
+                int detailClickedCount,
+                int changeDetectedCount,
+                boolean hitSecurityVerify,
+                boolean hitDailyLimit,
+                boolean stoppedByUser,
+                List<Long> newJobIds,
+                Map<Long, List<Long>> newJobIdsByTrack
+        ) {
+            this(scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, listRefreshedCount, detailClickedCount, changeDetectedCount, hitSecurityVerify, hitDailyLimit, stoppedByUser, newJobIds, newJobIdsByTrack, false);
+        }
+
         public RunSummary(
                 int scannedCount,
                 int newJobCount,
@@ -84,9 +102,9 @@ public class Liepin {
                 boolean stoppedByUser,
                 List<Long> newJobIds
         ) {
-            this(scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, listRefreshedCount, detailClickedCount, changeDetectedCount, hitSecurityVerify, hitDailyLimit, stoppedByUser, newJobIds, Map.of());
+            this(scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, listRefreshedCount, detailClickedCount, changeDetectedCount, hitSecurityVerify, hitDailyLimit, stoppedByUser, newJobIds, Map.of(), false);
         }
-}
+    }
 
     public enum ChatState {
         CONFIRMED_SUCCESS,
@@ -167,6 +185,7 @@ public class Liepin {
     private int maxPage = 50;
     private boolean isLimit = false;
     private boolean hitSecurityVerify = false;
+    private boolean hitLoginExpired = false;
     private boolean stoppedByUser = false;
     private int scannedCount = 0;
     private int newJobCount = 0;
@@ -185,6 +204,7 @@ public class Liepin {
         this.maxPage = 50;
         this.isLimit = false;
         this.hitSecurityVerify = false;
+        this.hitLoginExpired = false;
         this.stoppedByUser = false;
         this.scannedCount = 0;
         this.newJobCount = 0;
@@ -273,8 +293,12 @@ public class Liepin {
                         info("任务已手动停止");
                         break;
                     }
+                    if (hitLoginExpired) {
+                        info("检测到猎聘登录态已失效，已暂停任务，请重新登录后重试");
+                        break;
+                    }
                     if (hitSecurityVerify) {
-                        info("检测到猎聘安全验证或登录态失效，已暂停任务保护账号");
+                        info("检测到猎聘安全验证，已暂停任务保护账号");
                         break;
                     }
                     if (effectiveAutoDeliver && isLimit) {
@@ -305,7 +329,7 @@ public class Liepin {
             }
 
             // 通道 2（辅助）：关键词搜索
-            if (hasKeywordWork && !stoppedByUser && !hitSecurityVerify && !(effectiveAutoDeliver && isLimit)) {
+            if (hasKeywordWork && !stoppedByUser && !isBlocked() && !(effectiveAutoDeliver && isLimit)) {
                 int kwIdx = 0;
                 for (String keyword : keywords) {
                     kwIdx++;
@@ -314,8 +338,12 @@ public class Liepin {
                         info("任务已手动停止");
                         break;
                     }
+                    if (hitLoginExpired) {
+                        info("检测到猎聘登录态已失效，已暂停任务，请重新登录后重试");
+                        break;
+                    }
                     if (hitSecurityVerify) {
-                        info("检测到猎聘安全验证或登录态失效，已暂停任务保护账号");
+                        info("检测到猎聘安全验证，已暂停任务保护账号");
                         break;
                     }
                     if (effectiveAutoDeliver && isLimit) {
@@ -517,8 +545,9 @@ public class Liepin {
     ) {
         DeliveryBlock block = findDeliveryBlock(targetPage);
         if (block != DeliveryBlock.NONE) {
-            hitSecurityVerify = true;
-            return new ChatOutcome(ChatState.EXPLICIT_FAILURE, "点击聊一聊后触发猎聘登录或安全验证，未完成沟通", block);
+            recordBlock(block);
+            return new ChatOutcome(ChatState.EXPLICIT_FAILURE,
+                    block.loginExpired() ? "猎聘登录态已失效，请重新登录后重试" : "点击聊一聊后触发猎聘安全验证，未完成沟通", block);
         }
 
         // 优先检查本次目标按钮自身状态变化（即使按钮文案从「聊一聊」变成「继续聊」也能通过稳定句柄准确捕获）
@@ -903,9 +932,8 @@ public class Liepin {
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
             PlaywrightUtil.sleep(2);
 
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
-                log.warn("猎聘导航搜索页命中登录跳转或安全验证: {}", safeUrl(page));
+            if (checkAndRecordBlock(page)) {
+                log.warn("猎聘导航搜索页命中{}: {}", hitLoginExpired ? "登录失效" : "安全验证", safeUrl(page));
                 return;
             }
 
@@ -923,7 +951,7 @@ public class Liepin {
                     stoppedByUser = true;
                     return;
                 }
-                if (hitSecurityVerify) {
+                if (isBlocked()) {
                     return;
                 }
 
@@ -936,7 +964,7 @@ public class Liepin {
                         ? Integer.MAX_VALUE
                         : Math.max(0, maxScanForKeyword - scannedForKeyword);
                 int processed = collectCurrentPage(cleanKeyword, remainingBudget, effectiveAutoDeliver);
-                if (processed < 0 || hitSecurityVerify || stoppedByUser) {
+                if (processed < 0 || isBlocked() || stoppedByUser) {
                     break;
                 }
                 consecutiveEmptyPages = processed == 0 ? consecutiveEmptyPages + 1 : 0;
@@ -951,8 +979,7 @@ public class Liepin {
                 }
 
                 PlaywrightUtil.sleep(2);
-                if (isSecurityOrLoginPage(page)) {
-                    hitSecurityVerify = true;
+                if (checkAndRecordBlock(page)) {
                     break;
                 }
 
@@ -960,9 +987,8 @@ public class Liepin {
                     break;
                 }
                 PlaywrightUtil.sleep(2);
-                if (isSecurityOrLoginPage(page)) {
-                    hitSecurityVerify = true;
-                    log.warn("猎聘翻页后命中安全验证/登录重定向: {}", safeUrl(page));
+                if (checkAndRecordBlock(page)) {
+                    log.warn("猎聘翻页后命中{}: {}", hitLoginExpired ? "登录失效" : "安全验证", safeUrl(page));
                     break;
                 }
             }
@@ -974,8 +1000,7 @@ public class Liepin {
     private int collectCurrentPage(String keyword, int remainingBudget, boolean effectiveAutoDeliver) {
         try {
             // 先检测风控/登录页，再等待卡片挂载
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
+            if (checkAndRecordBlock(page)) {
                 return -1;
             }
 
@@ -989,8 +1014,7 @@ public class Liepin {
                 );
                 cardsMounted = true;
             } catch (Exception waitEx) {
-                if (isSecurityOrLoginPage(page)) {
-                    hitSecurityVerify = true;
+                if (checkAndRecordBlock(page)) {
                     return -1;
                 }
                 if (lastPageApiEntities.isEmpty()) {
@@ -1012,8 +1036,7 @@ public class Liepin {
                 } catch (Exception ignored) {}
             }
 
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
+            if (checkAndRecordBlock(page)) {
                 return -1;
             }
 
@@ -1144,8 +1167,8 @@ public class Liepin {
             // 低风控受控详情补抓（在独立临时标签页执行）
             fetchDetailsWithinBudget(detailCandidates);
 
-            // 若详情补抓期间触发安全验证或手动停止，绝不进入当页自动沟通
-            if (hitSecurityVerify || stoppedByUser) {
+            // 若详情补抓期间触发安全验证、登录失效或手动停止，绝不进入当页自动沟通
+            if (isBlocked() || stoppedByUser) {
                 return -1;
             }
 
@@ -1160,8 +1183,7 @@ public class Liepin {
                         stoppedByUser = true;
                         return -1;
                     }
-                    if (hitSecurityVerify || isSecurityOrLoginPage(page)) {
-                        hitSecurityVerify = true;
+                    if (isBlocked() || checkAndRecordBlock(page)) {
                         return -1;
                     }
                     if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver() || pj.verifiedCardJobId() == null) {
@@ -1229,7 +1251,7 @@ public class Liepin {
 
                         Locator receiptScope = pj.verifiedCardJobId().equals(extractJobIdFromCard(currentJobCard)) ? currentJobCard : null;
                         ChatOutcome outcome = evaluateChatOutcome(page, null, clickedHandle, receiptScope, chatOverlayPreExisting);
-                        if (hitSecurityVerify || isLimit) {
+                        if (isBlocked() || isLimit) {
                             return -1;
                         }
                         if (outcome.state() == ChatState.CONFIRMED_SUCCESS) {
@@ -1275,7 +1297,7 @@ public class Liepin {
         if (roundCap <= 0 || dailyCap <= 0) return;
 
         for (LiepinEntity job : candidates) {
-            if (shouldStop() || hitSecurityVerify) break;
+            if (shouldStop() || isBlocked()) break;
             if (detailClickedCount >= roundCap) break;
             String link = normalizeJobLink(job.getJobLink());
             if (job.getJobId() == null || isBlank(link)) continue;
@@ -1283,7 +1305,7 @@ public class Liepin {
             if (detailClickedCount > 0) {
                 // 详情页补抓保留拟人间隔（2.5~4.0s），避免连续高频新开标签页触发猎聘滑块验证
                 PlaywrightUtil.sleepMs(2500L + java.util.concurrent.ThreadLocalRandom.current().nextInt(1500));
-                if (shouldStop() || hitSecurityVerify) break;
+                if (shouldStop() || isBlocked()) break;
             }
             if (!liepinService.reserveDetailAttempt(dailyCap)) break;
             detailClickedCount++;
@@ -1302,9 +1324,8 @@ public class Liepin {
                     PlaywrightUtil.sleep(1);
                 }
 
-                if (isSecurityOrLoginPage(detailPage)) {
-                    log.warn("猎聘详情页触发验证/登录重定向，停止本轮详情补抓与自动沟通");
-                    hitSecurityVerify = true;
+                if (checkAndRecordBlock(detailPage)) {
+                    log.warn("猎聘详情页触发{}，停止本轮详情补抓与自动沟通", hitLoginExpired ? "登录失效" : "安全验证");
                     break;
                 }
 
@@ -1315,7 +1336,7 @@ public class Liepin {
             } catch (Exception e) {
                 log.warn("补抓猎聘岗位详情失败 (jobId={}): {}", job.getJobId(), e.getMessage());
             } finally {
-                if (!updated && !hitSecurityVerify) {
+                if (!updated && !isBlocked()) {
                     try { liepinService.touchDetailAttempted(job.getJobId()); } catch (Exception ex) {
                         log.warn("标记猎聘详情补抓尝试时间失败 (jobId={}): {}", job.getJobId(), ex.getMessage());
                     }
@@ -1755,6 +1776,26 @@ public class Liepin {
         return findDeliveryBlock(targetPage) != DeliveryBlock.NONE;
     }
 
+    private boolean isBlocked() {
+        return hitSecurityVerify || hitLoginExpired;
+    }
+
+    private boolean checkAndRecordBlock(Page targetPage) {
+        return recordBlock(findDeliveryBlock(targetPage));
+    }
+
+    private boolean recordBlock(DeliveryBlock block) {
+        if (block == DeliveryBlock.LOGIN_REQUIRED) {
+            hitLoginExpired = true;
+            return true;
+        }
+        if (block == DeliveryBlock.VERIFICATION_REQUIRED) {
+            hitSecurityVerify = true;
+            return true;
+        }
+        return false;
+    }
+
     private DeliveryBlock findDeliveryBlock(Page targetPage) {
         if (targetPage == null) return DeliveryBlock.NONE;
         // 仅检查 host + path，剔除 query 参数（避免搜索关键词包含 verify/login 等词误判为风控）
@@ -1844,7 +1885,9 @@ public class Liepin {
                 hitSecurityVerify,
                 isLimit,
                 stoppedByUser,
-                new ArrayList<>(newJobIds)
+                new ArrayList<>(newJobIds),
+                Map.of(),
+                hitLoginExpired
         );
     }
 

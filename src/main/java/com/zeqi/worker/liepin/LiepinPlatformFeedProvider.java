@@ -134,7 +134,11 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                     if (!path.isBlank() && observedApiPaths.size() < 24) {
                         observedApiPaths.add(path);
                     }
-                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads);
+                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads, payload -> {
+                        if (playwrightManager != null) {
+                            playwrightManager.recordConsumedPlatformApiResponse("liepin", payload.url(), payload.body());
+                        }
+                    });
                 }
             } catch (Exception ignored) {}
         });
@@ -165,6 +169,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                             "探测猎聘自选期望时遇到安全验证，已暂停保护账号");
                 }
                 if (waitForStableLiepinLoginRedirect(page)) {
+                    if (playwrightManager != null) playwrightManager.markLoginExpired("liepin");
                     return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_NOT_LOGGED_IN,
                             "猎聘登录态已失效，请重新登录");
                 }
@@ -194,6 +199,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                         "探测猎聘自选期望时遇到安全验证，已暂停保护账号");
             }
             if (isLiepinLogin(page)) {
+                if (playwrightManager != null) playwrightManager.markLoginExpired("liepin");
                 return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_NOT_LOGGED_IN,
                         "猎聘登录态已失效，请重新登录");
             }
@@ -247,7 +253,11 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
             try {
                 Response resp = req.response();
                 if (resp != null && PlatformFeedSnapshots.isFavoriteListUrl(resp.url(), DOMAIN)) {
-                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads);
+                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads, payload -> {
+                        if (playwrightManager != null) {
+                            playwrightManager.recordConsumedPlatformApiResponse("liepin", payload.url(), payload.body());
+                        }
+                    });
                 }
             } catch (Exception ignored) {}
         });
@@ -265,6 +275,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                     "读取猎聘收藏职位时遇到安全验证，已暂停保护账号");
         }
         if (isLiepinLogin(page)) {
+            if (playwrightManager != null) playwrightManager.markLoginExpired("liepin");
             return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_LIEPIN, STATUS_NOT_LOGGED_IN,
                     "猎聘登录态已失效，请重新登录");
         }

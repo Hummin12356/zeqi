@@ -20,7 +20,7 @@ import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import BossBrandLogo from '@/app/boss/components/BossBrandLogo'
 import BossMissionControlBar, { MonitorStatus } from '@/app/boss/components/BossMissionControlBar'
-import AnalysisContent, { BossFilterState, DEFAULT_BOSS_FILTER, readJobFilterParams } from '@/app/boss/analysis/AnalysisContent'
+import AnalysisContent, { type BossFilterState, DEFAULT_BOSS_FILTER, type JobListSort, readJobFilterParams } from '@/app/boss/analysis/AnalysisContent'
 import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
 import TrackFilterBar, { type SyncedDirectionMeta } from '@/app/components/TrackFilterBar'
 import PlatformExpectationsCard, { type ExpectationBindingItem } from '@/app/components/PlatformExpectationsCard'
@@ -225,6 +225,7 @@ export default function BossPage() {
   const [openingLogin, setOpeningLogin] = useState(false)
   // 融合顶栏中间 4 态紧凑分段：数据洞察 / 岗位列表 / AI 参谋（独立深度研判与备战工作台）/ 平台配置
   const [activeView, setActiveView] = useState<'charts' | 'jobs' | 'advisor' | 'config'>('charts')
+  const [jobSort, setJobSort] = useState<JobListSort>('score')
   const [advisorFocusJobId, setAdvisorFocusJobId] = useState<number | null>(null)
   const [jobsFocusJobId, setJobsFocusJobId] = useState<number | null>(null)
   const [advisorPoolMeta, setAdvisorPoolMeta] = useState<{ total: number; active: number }>({ total: 0, active: 0 })
@@ -1219,16 +1220,19 @@ export default function BossPage() {
     setLoggingOut(true)
     try {
       const response = await fetch(`${API_BASE}/api/boss/logout`, { method: 'POST' })
-      const data = await response.json()
-      if (data.success) {
+      const data = await response.json().catch(() => ({}))
+      if (response.ok && data.success) {
         applyLoginStatus(false, performance.now(), false)
         setIsDelivering(false)
         setStoppingTask(false)
-        console.info('已退出登录，数据库Cookie已置空')
-        setLogoutResult({ success: true, message: '已退出登录，Cookie已清空。' })
+        setLogoutResult({
+          success: true,
+          message: data.message || '已退出登录并清除本机登录状态。',
+        })
         setShowLogoutResultDialog(true)
       } else {
         console.warn('退出登录失败：', data.message)
+        triggerMonitorRefresh()
         setLogoutResult({ success: false, message: `退出登录失败：${data.message || '服务返回异常。'}` })
         setShowLogoutResultDialog(true)
       }
@@ -1847,6 +1851,7 @@ export default function BossPage() {
         onStatusSync={syncMonitorStatus}
         onTaskCompleted={triggerDataRefresh}
         onResumeScan={() => void handleScanNow()}
+        onOpenLogin={() => void handleOpenBossLogin()}
         onOpenScheduleConfig={handleOpenScheduleConfig}
       />
 
@@ -1902,6 +1907,9 @@ export default function BossPage() {
             {activeView === 'jobs' && (
               <AnalysisContent
                 viewMode="jobs"
+                jobSort={jobSort}
+                onJobSortChange={setJobSort}
+                onOpenCommuteMap={() => setActiveView('charts')}
                 selectedTrackId={selectedTrackId}
                 directionBarSlot={embeddedDirectionBar}
                 filters={sharedFilters}

@@ -2,7 +2,6 @@ package com.zeqi.application.wpin.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.scoring.service.OverseasLocationCatalog;
-import com.zeqi.application.service.CookieService;
 import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import com.zeqi.application.wpin.dto.WpinModels.WpinConfigDto;
 import com.zeqi.application.wpin.service.WpinService;
@@ -44,9 +43,6 @@ public class WpinController {
 
     @Autowired(required = false)
     private PlaywrightManager playwrightManager;
-
-    @Autowired(required = false)
-    private CookieService cookieService;
 
     private final List<SseEmitter> progressEmitters = new CopyOnWriteArrayList<>();
 
@@ -189,20 +185,13 @@ public class WpinController {
     @PostMapping("/logout")
     public ResponseEntity<Map<String, Object>> logoutWpin() {
         Map<String, Object> response = new LinkedHashMap<>();
+        if (playwrightManager == null) {
+            return ResponseEntity.status(503).body(Map.of("success", false, "message", "浏览器管理器未就绪"));
+        }
         try {
-            if (cookieService != null) {
-                cookieService.clearCookieByPlatform("wpin", "manual logout");
-            }
-            if (playwrightManager != null) {
-                try {
-                    playwrightManager.clearWpinCookies();
-                } catch (Exception e) {
-                    log.warn("清理外聘网上下文 Cookie 异常（忽略）: {}", e.getMessage());
-                }
-                playwrightManager.setLoginStatus("wpin", false);
-            }
+            playwrightManager.logout("wpin");
             response.put("success", true);
-            response.put("message", "外聘网已退出登录并清理本地 Cookie");
+            response.put("message", "外聘网已退出登录并清除本机登录状态");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("外聘网退出登录失败", e);

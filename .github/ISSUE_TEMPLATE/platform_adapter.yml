@@ -1,13 +1,14 @@
 name: 招聘平台适配异常 (Platform Adapter)
-description: 反馈 Boss 直聘、智联招聘、猎聘或前程无忧页面改版导致的登录、采集或只读同步失效
+description: 反馈 Boss 直聘、智联招聘、猎聘、前程无忧、央国企招聘或外聘网页面/接口改版导致的登录、采集、投递或同步失效
 title: "[Platform] "
 labels: ["bug", "platform-adapter"]
 body:
   - type: markdown
     attributes:
       value: |
-        本模板专门用于定位四大招聘平台的页面改版、选择器失效或风控跳转问题。
-        提交前请确认**切勿粘贴个人 Cookie、真实简历、手机号或未脱敏的聊天截图**（截图前请先按 `Alt + P` 开启隐私遮蔽）。
+        本模板专门用于定位六大招聘平台的页面改版、选择器失效、登录态异常或风控跳转问题。
+        提交前建议先在「设置 → 关于与更新」运行**一键环境与风控体检**（异常时可尝试切换本机 Chrome / Edge 兜底内核）；如问题仍存在，可预览确认后直接上传**强脱敏 `.zip` 诊断包**。
+        **切勿手动粘贴个人 Cookie、真实简历、手机号或未脱敏的聊天截图**（截图前请先按 `Alt + P` 开启隐私遮蔽）。
   - type: dropdown
     id: platform
     attributes:
@@ -17,6 +18,8 @@ body:
         - 智联招聘
         - 猎聘
         - 前程无忧 (51job)
+        - 央国企招聘（国聘网 / 24365 / 官网源）
+        - 外聘网（出海 / 驻外）
     validations:
       required: true
   - type: dropdown
@@ -24,13 +27,14 @@ body:
     attributes:
       label: 失效环节
       options:
-        - 扫码登录 / 登录态检测
+        - 扫码登录 / 登录态检测 / 掉线误判
         - 岗位列表采集（搜索或平台推荐流）
         - 岗位详情补抓
         - 自选方向 / 收藏职位只读同步
         - 在线简历只读同步
+        - 央国企公告附件筛岗 / 外部 Excel 导入
         - HR 沟通记录与投递动态只读同步
-        - 单岗沟通 / 投递确认
+        - 单岗沟通 / 批量确认投递与回执识别
     validations:
       required: true
   - type: dropdown
@@ -57,20 +61,21 @@ body:
   - type: input
     id: version
     attributes:
-      label: 版本号与系统环境
-      description: 可在左下角版本弹窗中点击「复制诊断信息」直接粘贴
-      placeholder: 例如：v1.1.5 / Windows 11 / 内置开源 Chromium
+      label: 版本号与浏览器内核环境
+      description: 可在「设置 → 关于与更新」点击「复制诊断信息」直接粘贴
+      placeholder: 例如：v1.1.8 / Windows 11 / 内置开源 Chromium（或已切换本机 Chrome / Edge）
     validations:
       required: true
   - type: textarea
     id: details
     attributes:
-      label: 异常现象与脱敏日志
-      description: 请描述具体现象，并粘贴托盘「打开日志目录」中报错附近的脱敏日志；如观察到目标网站页面结构变化可一并说明
+      label: 异常现象与脱敏诊断包 / 日志
+      description: 推荐直接拖入「设置 → 关于与更新 → 环境与诊断体检」导出的强脱敏 .zip 诊断包（自动隐藏简历、公司/岗位、Cookie 与代理凭据），并简述触发步骤与页面变化
       placeholder: |
         - 触发操作：
         - 实际现象：
-        - 脱敏日志片段：
+        - 体检结果 / 切换内核是否仍复现：
+        - 脱敏诊断包或日志片段：
     validations:
       required: true
   - type: checkboxes

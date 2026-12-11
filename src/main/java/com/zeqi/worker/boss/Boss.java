@@ -146,8 +146,31 @@ public class Boss {
             List<Long> newJobIds,
             Map<Long, List<Long>> newJobIdsByTrack,
             boolean stoppedByUser,
-            DetailBudgetCap detailBudgetCap
+            DetailBudgetCap detailBudgetCap,
+            boolean hitLoginExpired
     ) {
+        public RunSummary(
+                ExecutionMode mode,
+                int scannedCount,
+                int newJobCount,
+                int qualifiedNewJobCount,
+                int deliveredCount,
+                boolean hitSecurityVerify,
+                boolean hitDailyLimit,
+                List<NewJobDigest> qualifiedNewJobs,
+                int listRefreshedCount,
+                int detailClickedCount,
+                int changeDetectedCount,
+                List<Long> newJobIds,
+                Map<Long, List<Long>> newJobIdsByTrack,
+                boolean stoppedByUser,
+                DetailBudgetCap detailBudgetCap
+        ) {
+            this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
+                    hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
+                    newJobIds, newJobIdsByTrack, stoppedByUser, detailBudgetCap, false);
+        }
+
         public RunSummary(ExecutionMode mode, int scannedCount, int newJobCount, int qualifiedNewJobCount,
                           int deliveredCount, boolean hitSecurityVerify, boolean hitDailyLimit,
                           List<NewJobDigest> qualifiedNewJobs, int listRefreshedCount, int detailClickedCount,
@@ -155,7 +178,7 @@ public class Boss {
                           boolean stoppedByUser) {
             this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
                     hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
-                    newJobIds, newJobIdsByTrack, stoppedByUser, DetailBudgetCap.NONE);
+                    newJobIds, newJobIdsByTrack, stoppedByUser, DetailBudgetCap.NONE, false);
         }
 
         public RunSummary(ExecutionMode mode, int scannedCount, int newJobCount, int qualifiedNewJobCount,
@@ -164,19 +187,25 @@ public class Boss {
                           int changeDetectedCount, List<Long> newJobIds, Map<Long, List<Long>> newJobIdsByTrack) {
             this(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, hitSecurityVerify,
                     hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount, changeDetectedCount,
-                    newJobIds, newJobIdsByTrack, false, DetailBudgetCap.NONE);
+                    newJobIds, newJobIdsByTrack, false, DetailBudgetCap.NONE, false);
         }
 
         public RunSummary asStoppedByUser() {
             return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
                     hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
-                    changeDetectedCount, newJobIds, newJobIdsByTrack, true, detailBudgetCap);
+                    changeDetectedCount, newJobIds, newJobIdsByTrack, true, detailBudgetCap, hitLoginExpired);
         }
 
         public RunSummary withDetailBudgetCap(DetailBudgetCap cap) {
             return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
                     hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
-                    changeDetectedCount, newJobIds, newJobIdsByTrack, stoppedByUser, cap);
+                    changeDetectedCount, newJobIds, newJobIdsByTrack, stoppedByUser, cap, hitLoginExpired);
+        }
+
+        public RunSummary withLoginExpired(boolean loginExpired) {
+            return new RunSummary(mode, scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount,
+                    hitSecurityVerify, hitDailyLimit, qualifiedNewJobs, listRefreshedCount, detailClickedCount,
+                    changeDetectedCount, newJobIds, newJobIdsByTrack, stoppedByUser, detailBudgetCap, loginExpired);
         }
 
         public RunSummary(
@@ -265,6 +294,13 @@ public class Boss {
         }
     }
 
+    /** 继承自 SecurityVerifyPausedException 以保证全部内层 try/catch 原样穿透，外层 executeWithSummary 优先单独捕获为登录失效 */
+    private static class LoginExpiredException extends SecurityVerifyPausedException {
+        LoginExpiredException(String message) {
+            super(message);
+        }
+    }
+
     private record ParsedJobDetail(
             BossJobDataEntity entity,
             boolean isNewRecord,
@@ -302,6 +338,7 @@ public class Boss {
     private String activeCursorScope = null;
     private int activeCardCursorIndex = 0;
     private boolean hitSecurityVerify = false;
+    private volatile boolean hitLoginExpired = false;
     private boolean hitDailyLimit = false;
     private DetailBudgetCap detailBudgetCap = DetailBudgetCap.NONE;
     private final List<NewJobDigest> qualifiedNewJobs = new ArrayList<>();
@@ -372,6 +409,7 @@ public class Boss {
         activeCursorScope = null;
         activeCardCursorIndex = 0;
         hitSecurityVerify = false;
+        hitLoginExpired = false;
         hitDailyLimit = false;
         detailBudgetCap = DetailBudgetCap.NONE;
         qualifiedNewJobs.clear();
@@ -410,14 +448,14 @@ public class Boss {
                         break;
                     }
                     scanExpectationFeed(expect);
-                    if (hitSecurityVerify || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
+                    if (hitSecurityVerify || hitLoginExpired || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
                         break;
                     }
                 }
             }
 
             // 辅助通道 2：关键词精准搜索（沿用本轮剩余详情预算，补足平台推荐盲区）
-            if (hasKeywordWork && !hitSecurityVerify
+            if (hasKeywordWork && !hitSecurityVerify && !hitLoginExpired
                     && !(shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
                 List<String> cities = (config.getCityCode() != null && !config.getCityCode().isEmpty())
                         ? config.getCityCode()
@@ -428,10 +466,16 @@ public class Boss {
                         break;
                     }
                     postJobByCity(cityCode);
-                    if (hitSecurityVerify || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
+                    if (hitSecurityVerify || hitLoginExpired || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
                         break;
                     }
                 }
+            }
+        } catch (LoginExpiredException e) {
+            hitLoginExpired = true;
+            log.warn("检测到 Boss 登录态失效，提前结束本轮扫描: {}", e.getMessage());
+            if (progressCallback != null) {
+                progressCallback.accept("Boss 直聘登录态已失效，本轮已暂停，请重新扫码登录", 0, 0);
             }
         } catch (SecurityVerifyPausedException e) {
             hitSecurityVerify = true;
@@ -454,7 +498,7 @@ public class Boss {
                 detailClickedCount,
                 changeDetectedCount,
                 List.copyOf(newJobIds)
-        ).withDetailBudgetCap(detailBudgetCap);
+        ).withDetailBudgetCap(detailBudgetCap).withLoginExpired(hitLoginExpired);
     }
 
     /**
@@ -773,7 +817,7 @@ public class Boss {
                     null,
                     null
             );
-            if (hitSecurityVerify || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
+            if (hitSecurityVerify || hitLoginExpired || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
                 return;
             }
         }
@@ -866,6 +910,7 @@ public class Boss {
                             && isSuccessfulHttpResponse(r) && collectListCardSnapshots(r.text(), refreshed),
                     new Page.WaitForResponseOptions().setTimeout(8_000),
                     () -> {
+                        warnIfSecurityCheck(label);
                         clickStarted.set(true);
                         tab.click(new Locator.ClickOptions().setTimeout(4_000));
                     }
@@ -919,7 +964,9 @@ public class Boss {
                     String rUrl = resp.url();
                     if (isBossJobListApiUrl(rUrl)
                             && isSuccessfulHttpResponse(resp)) {
-                        collectListCardSnapshots(resp.text(), listSnapshotsByEncryptId);
+                        String body = resp.text();
+                        inspectBossApiResponseAuthStatus(body, rUrl);
+                        collectListCardSnapshots(body, listSnapshotsByEncryptId);
                     }
                 } catch (SecurityVerifyPausedException e) {
                     throw e;
@@ -943,6 +990,7 @@ public class Boss {
 
             // 进列表页 + 等列表渲染，整段带重试
             openJobListWithRetry(keyword, url, cityCode);
+            warnIfSecurityCheck(keyword);
             if (expectToActivate != null) {
                 if (!trySelectExpectationTab(expectToActivate, listSnapshotsByEncryptId, entryDetails)) {
                     return;
@@ -966,6 +1014,7 @@ public class Boss {
             // 能把 playwright 线程占死几十分钟 —— 整个应用跟着卡住、投递任务也永远结束不了。
             boolean loadedAll = false;
             for (int i = 0; i < 300; i++) {
+                warnIfSecurityCheck(keyword);
                 // 停止检查：滚动加载过程中也要及时响应
                 if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                     progressCallback.accept("用户取消投递", 0, 0);
@@ -989,7 +1038,8 @@ public class Boss {
                         loadedAll = true;
                         break;
                     }
-                    // 按视口高度的90%渐进滚动，触发懒加载
+                    // 按视口高度渐进滚动，触发懒加载
+                    warnIfSecurityCheck(keyword);
                     page.evaluate("() => window.scrollBy(0, Math.floor(window.innerHeight * 1.5))");
 
                     // 获取卡片数量变化，判断是否需要强制触底
@@ -1012,6 +1062,7 @@ public class Boss {
                     lastCount = currentCount;
 
                     if (stableTries >= 3) { // 连续多次无新增，则强制触底一次
+                        warnIfSecurityCheck(keyword);
                         page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)");
                         // 触底不再等待，继续检测 footer 出现
                     }
@@ -1045,6 +1096,7 @@ public class Boss {
             progressCallback.accept("岗位加载完成：" + keyword, 0, loadedCount);
 
             // 2. 回到页面顶部
+            warnIfSecurityCheck(keyword);
             page.evaluate("window.scrollTo(0, 0);");
             PlaywrightUtil.sleep(1);
 
@@ -1061,6 +1113,7 @@ public class Boss {
             if (!existingByEncryptId.isEmpty() && scanLimit > 0) {
                 int probeLimit = Math.min(scanLimit, 30);
                 for (int p = 0; p < probeLimit; p++) {
+                    warnIfSecurityCheck(keyword);
                     String pid = extractCardEncryptId(cards.nth(p));
                     if (pid != null && !pid.isBlank()) {
                         probedCards++;
@@ -1089,6 +1142,7 @@ public class Boss {
                 int i = (startIndex + step) % scanLimit;
                 activeCursorScope = cursorScope;
                 activeCardCursorIndex = i;
+                warnIfSecurityCheck(keyword);
                 // 检查是否需要停止
                 if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                     if (progressCallback != null) progressCallback.accept("用户取消任务", i, scanLimit);
@@ -1182,12 +1236,16 @@ public class Boss {
                     try {
                         if (clicksNeeded == 2) {
                             // 首卡默认展开时，切到第二张后再返回首卡，两次点击均计入预算。
+                            warnIfSecurityCheck(keyword);
                             clickDetailCard(cards.nth(1));
                             PlaywrightUtil.sleep(1);
                             warnIfSecurityCheck(keyword);
                         }
                         Locator card = cards.nth(i);
-                        Response response = page.waitForResponse(Boss::isJobDetailResponse, () -> clickDetailCard(card));
+                        Response response = page.waitForResponse(Boss::isJobDetailResponse, () -> {
+                            warnIfSecurityCheck(keyword);
+                            clickDetailCard(card);
+                        });
                         if (isSuccessfulHttpResponse(response)) detailBody = response.text();
                     } catch (SecurityVerifyPausedException e) {
                         throw e;
@@ -1220,7 +1278,14 @@ public class Boss {
                         org.json.JSONObject brand = zpData != null ? zpData.optJSONObject("brandComInfo") : null;
                         org.json.JSONObject boss = zpData != null ? zpData.optJSONObject("bossInfo") : null;
                         String detailId = jobInfo != null ? jobInfo.optString("encryptId", null) : null;
-                        if (jobInfo == null || (root.has("code") && root.optInt("code", -1) != 0)
+                        if (root.has("code") && root.optInt("code", -1) != 0) {
+                            inspectBossApiResponseAuthStatus(body, "/wapi/zpgeek/job/detail.json");
+                            if (hitLoginExpired) {
+                                warnIfSecurityCheck(keyword);
+                            }
+                            continue;
+                        }
+                        if (jobInfo == null
                                 || (cardEncryptId != null && (detailId == null || !cardEncryptId.equals(detailId.trim())))) {
                             continue;
                         }
@@ -1358,6 +1423,7 @@ public class Boss {
                 // 为避免点击下面的卡片触发页面刷新：在点击5个卡片之后，每次点击后适度下滑
                 try {
                     if (i >= 5) {
+                        warnIfSecurityCheck(keyword);
                         page.evaluate("window.scrollBy(0, 140);");
                         PlaywrightUtil.sleep(1);
                     }
@@ -1368,15 +1434,8 @@ public class Boss {
                 // 按 wait_time 降速，别把风控刷出来
                 pauseBetweenJobs();
 
-                // 停顿期间可能已经被弹到安全验证页，发现了就停下来等人工过验证，
-                // 而不是继续闷头点下去（继续点只会让后面的关键词全部失败）
-                if (isSecurityVerifyUrl(safeUrl())) {
-                    log.warn("【{}】遍历过程中被跳转到安全验证页：{}", keyword, safeUrl());
-                    if (progressCallback != null) {
-                        progressCallback.accept("触发Boss安全校验，请在浏览器中手动完成验证", i + 1, scanLimit);
-                    }
-                    waitForSliderVerify(page);
-                }
+                // 停顿期间可能已经被弹到安全验证页或登录页，发现了就立刻中止或等人工过验证
+                warnIfSecurityCheck(keyword);
             }
             if (savedCursor != 0 && !deferred) {
                 bossService.setDetailCursor(cursorScope, 0);
@@ -2291,7 +2350,10 @@ public class Boss {
                             }
                         },
                         new Page.WaitForResponseOptions().setTimeout(8_000),
-                        () -> target.click(new Locator.ClickOptions().setTimeout(5_000))
+                        () -> {
+                            warnIfSecurityCheck(keyword);
+                            target.click(new Locator.ClickOptions().setTimeout(5_000));
+                        }
                 );
             } catch (SecurityVerifyPausedException e) {
                 throw e;
@@ -2671,7 +2733,7 @@ public class Boss {
     }
 
     /**
-     * 落地后检查是否被弹到风控/验证页，日志里能直接看出是哪一步触发的。
+     * 落地后检查是否被弹到风控/验证页或登录失效页，区分安全验证与登录过期。
      */
     private void warnIfSecurityCheck(String keyword) {
         String url = safeUrl();
@@ -2681,7 +2743,54 @@ public class Boss {
                 progressCallback.accept("触发Boss安全校验，请手动完成验证", 0, 0);
             }
             waitForSliderVerify(page);
+            url = safeUrl();
         }
+        if (hitLoginExpired || isBossLoginRedirectUrl(url)) {
+            hitLoginExpired = true;
+            persistActiveCursorCheckpoint();
+            log.warn("【{}】检测到 Boss 登录态失效（当前页={}），中止本轮扫描", keyword, url);
+            throw new LoginExpiredException("Boss 直聘登录态已失效，请重新扫码登录");
+        }
+    }
+
+    public static boolean isBossLoginRedirectUrl(String url) {
+        if (url == null || url.isBlank() || isSecurityVerifyUrl(url)) {
+            return false;
+        }
+        String pathOnly = url.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
+        return pathOnly.contains("zhipin.com")
+                && (pathOnly.contains("/web/user/") || pathOnly.contains("/web/passport/zp/login"));
+    }
+
+    public static boolean isBossApiLoginExpiredMessage(int code, String message) {
+        if (code == 0 || message == null || message.isBlank()) {
+            return false;
+        }
+        String msg = message.trim();
+        return msg.contains("请先登录") || msg.contains("未登录")
+                || msg.contains("登录失效") || msg.contains("登录已失效")
+                || msg.contains("重新登录") || msg.contains("登录过期");
+    }
+
+    private void inspectBossApiResponseAuthStatus(String body, String apiPath) {
+        if (body == null || body.isBlank() || !body.trim().startsWith("{")) {
+            return;
+        }
+        try {
+            org.json.JSONObject root = new org.json.JSONObject(body);
+            if (!root.has("code")) return;
+            int code = root.optInt("code", 0);
+            if (code == 0) return;
+            String msg = root.optString("message", root.optString("msg", ""));
+            if (isBossApiLoginExpiredMessage(code, msg)) {
+                hitLoginExpired = true;
+                log.warn("Boss 接口返回登录失效信号: path={}, code={}, message={}",
+                        apiPath != null ? apiPath.split("[?#]", 2)[0] : "", code, msg);
+            } else {
+                log.debug("Boss 接口返回非 0 状态: path={}, code={}, message={}",
+                        apiPath != null ? apiPath.split("[?#]", 2)[0] : "", code, msg);
+            }
+        } catch (Throwable ignored) {}
     }
 
     /**
@@ -2720,8 +2829,14 @@ public class Boss {
         }
         String encryptUserId = observedJob != null ? observedJob.getEncryptUserId()
                 : encryptId != null ? encryptIdToUserId.get(encryptId) : null;
-        return submitByDetailUrl(detailUrl, keyword, job, encryptId, encryptUserId, null, null, null, null,
-                observedJob != null ? observedJob.getId() : null, activeTrackId, null).success();
+        warnIfSecurityCheck(keyword);
+        SingleDeliverResult delivery = submitByDetailUrl(detailUrl, keyword, job, encryptId, encryptUserId,
+                null, null, null, null, observedJob != null ? observedJob.getId() : null, activeTrackId, null);
+        if (delivery.block().loginExpired()) {
+            hitLoginExpired = true;
+            warnIfSecurityCheck(keyword);
+        }
+        return delivery.success();
     }
 
     /** 打开岗位详情页并执行一次打招呼、可选配图发送和状态落库。 */
@@ -2758,6 +2873,7 @@ public class Boss {
         // 2. 在新窗口打开详情页
         Page detailPage = page.context().newPage();
         try (BossChatNavigator navigator = new BossChatNavigator(detailPage)) {
+            if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
             detailPage.navigate(detailUrl);
             PlaywrightUtil.sleep(1);
             DeliveryBlock block = detectDeliveryBlock(detailPage);
@@ -2806,8 +2922,9 @@ public class Boss {
                     return NOT_SENT;
                 }
             }
-            BossChatNavigator.Chat chat = navigator.open(chatBtn.first(), repeatChat,
-                    effectiveAllowRepeatChat, shouldStopCallback, 20_000);
+            BossChatNavigator.Chat chat = navigator.open(chatBtn.first(), repeatChat, effectiveAllowRepeatChat,
+                    () -> hitLoginExpired || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())),
+                    20_000);
             if (chat == null) {
                 block = detectDeliveryBlock(detailPage);
                 if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
@@ -2856,10 +2973,12 @@ public class Boss {
                     || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
                 return NOT_SENT;
             }
+            if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
             // 6. 输入打招呼语
             Locator input = inputLocator.first();
             input.click();
             Object tagObj = input.evaluate("el => el.tagName.toLowerCase()");
+            if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
             if (tagObj instanceof String && ((String) tagObj).equals("textarea")) {
                 input.fill(message);
             } else {
@@ -2873,6 +2992,7 @@ public class Boss {
             if (sendText.count() > 0) {
                 block = detectDeliveryBlock(detailPage);
                 if (block != DeliveryBlock.NONE) return blockedDelivery(block, false);
+                if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
                 try {
                     sendText.first().click();
                     detailPage.waitForTimeout(1_000);
@@ -2890,7 +3010,7 @@ public class Boss {
 
             // 8. 发送图片简历（优先使用本次解析简历包自带图片简历，支持单次覆盖与未来多线程隔离）
             boolean imgResume = false;
-            if (sendSuccess && effectiveSendImgResume
+            if (sendSuccess && effectiveSendImgResume && !hitLoginExpired
                     && (shouldStopCallback == null || !Boolean.TRUE.equals(shouldStopCallback.get()))) {
                 imgResume = sendImageResume(detailPage, resumeSnapshot, confirmedImage);
             }
@@ -3757,7 +3877,7 @@ public class Boss {
                 persistActiveCursorCheckpoint();
                 throw new SecurityVerifyPausedException("滑块验证超时（超过5分钟）");
             }
-            PlaywrightUtil.sleep(2);
+            page.waitForTimeout(2_000);
         }
     }
 

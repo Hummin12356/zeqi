@@ -27,6 +27,7 @@ import { createSSEWithBackoff } from '@/lib/sse'
 import AnalysisContent, {
   type BossFilterState,
   DEFAULT_BOSS_FILTER,
+  type JobListSort,
   readJobFilterParams,
 } from '@/app/boss/analysis/AnalysisContent'
 import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
@@ -140,6 +141,7 @@ export default function PlatformWorkbenchShell({
   const desc = getPlatformDescriptor(platform)
 
   const [activeView, setActiveView] = useState<WorkbenchView>(desc.requiresLogin ? 'charts' : 'jobs')
+  const [jobSort, setJobSort] = useState<JobListSort>('score')
   const [isLoggedIn, setIsLoggedIn] = useState(!desc.requiresLogin)
   const [hasSavedSession, setHasSavedSession] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(desc.requiresLogin)
@@ -580,12 +582,15 @@ export default function PlatformWorkbenchShell({
     try {
       const res = await fetch(`${API_BASE}/api/${desc.apiPrefix}/logout`, { method: 'POST' })
       const data = await res.json().catch(() => ({}))
-      setIsLoggedIn(false)
-      setHasSavedSession(false)
+      const ok = Boolean(res.ok && data.success)
+      if (ok) {
+        setIsLoggedIn(false)
+        setHasSavedSession(false)
+      }
       setShowLogoutDialog(false)
       setNotice({
-        success: Boolean(data.success),
-        text: data.message || `已退出 ${desc.displayName} 并清理 Cookie`,
+        success: ok,
+        text: data.message || (ok ? `已退出 ${desc.displayName} 并清除本机登录状态` : '退出登录失败，请稍后重试'),
       })
       triggerMonitorRefresh()
     } catch {
@@ -1457,6 +1462,7 @@ export default function PlatformWorkbenchShell({
             triggerMonitorRefresh()
           }}
           onResumeScan={() => void handleScanNow()}
+          onOpenLogin={desc.requiresLogin ? () => void handleOpenLogin() : undefined}
           onOpenScheduleConfig={handleOpenScheduleConfig}
         />
       )}
@@ -1505,6 +1511,9 @@ export default function PlatformWorkbenchShell({
               <AnalysisContent
                 platform={platform}
                 viewMode="jobs"
+                jobSort={jobSort}
+                onJobSortChange={setJobSort}
+                onOpenCommuteMap={() => setActiveView('charts')}
                 selectedTrackId={selectedTrackId}
                 directionBarSlot={embeddedDirectionBar}
                 filters={sharedFilters}

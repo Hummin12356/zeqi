@@ -4,10 +4,14 @@ import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
 import com.microsoft.playwright.PlaywrightException;
+import com.microsoft.playwright.options.Cookie;
 import com.zeqi.application.controller.CookieController;
 import com.zeqi.application.controller.PlaywrightController;
+import com.zeqi.application.entity.CookieEntity;
 import com.zeqi.application.service.CookieService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpStatus;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -20,6 +24,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -127,6 +132,85 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
         } finally {
             releaseSave.countDown();
             requests.shutdownNow();
+            mgr.destroy();
+        }
+    }
+
+    @Test
+    void logoutClearsBackupAfterAnInFlightSaveAndBlocksNewSaves() throws Exception {
+        PlaywrightManager mgr = spy(new PlaywrightManager());
+        BrowserContext context = initializeBrowser(mgr);
+        CookieService cookieService = mock(CookieService.class);
+        ReflectionTestUtils.setField(mgr, "cookieService", cookieService);
+        CountDownLatch saveStarted = new CountDownLatch(1);
+        CountDownLatch releaseSave = new CountDownLatch(1);
+        CountDownLatch logoutStarted = new CountDownLatch(1);
+
+        mgr.setLoginStatus("boss", true);
+        when(context.cookies()).thenReturn(List.of(
+                new Cookie("wt2", "save-fixture").setDomain(".zhipin.com").setPath("/")));
+        AtomicReference<String> backup = new AtomicReference<>();
+        when(cookieService.saveOrUpdateCookie(eq("boss"), anyString(), eq("config save"))).thenAnswer(call -> {
+            saveStarted.countDown();
+            assertTrue(releaseSave.await(10, TimeUnit.SECONDS));
+            backup.set(call.getArgument(1));
+            return true;
+        });
+        when(cookieService.clearCookieByPlatform("boss", "manual logout")).thenAnswer(call -> {
+            backup.set("");
+            return true;
+        });
+        doAnswer(call -> {
+            if (!mgr.isLoggedIn("boss")) logoutStarted.countDown();
+            return call.callRealMethod();
+        }).when(mgr).runOnPlaywright(any());
+
+        var requests = Executors.newSingleThreadExecutor();
+        try {
+            assertTrue(mgr.trySaveCookiesToDb("boss", "config save"));
+            assertTrue(saveStarted.await(5, TimeUnit.SECONDS));
+            var logout = requests.submit(() -> mgr.logout("boss"));
+            assertTrue(logoutStarted.await(5, TimeUnit.SECONDS));
+            assertFalse(mgr.isLoggedIn("boss"));
+            assertFalse(mgr.trySaveCookiesToDb("boss", "late save"));
+            verify(cookieService, never()).clearCookieByPlatform(anyString(), anyString());
+
+            releaseSave.countDown();
+            logout.get(5, TimeUnit.SECONDS);
+
+            var order = inOrder(cookieService, context);
+            order.verify(cookieService).saveOrUpdateCookie(eq("boss"), contains("save-fixture"), eq("config save"));
+            order.verify(context).clearCookies(any(BrowserContext.ClearCookiesOptions.class));
+            order.verify(cookieService).clearCookieByPlatform("boss", "manual logout");
+            assertEquals("", backup.get());
+            assertFalse(mgr.isLoggedIn("boss"));
+        } finally {
+            releaseSave.countDown();
+            requests.shutdownNow();
+            mgr.destroy();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void logoutWithoutABrowserDistinguishesFailedClearFromMissingBackup(boolean backupExists) {
+        PlaywrightManager mgr = new PlaywrightManager();
+        CookieService cookieService = mock(CookieService.class);
+        ReflectionTestUtils.setField(mgr, "cookieService", cookieService);
+        if (backupExists) {
+            when(cookieService.getCookieByPlatform("boss")).thenReturn(new CookieEntity());
+        }
+
+        try {
+            if (backupExists) {
+                assertThrows(IllegalStateException.class, () -> mgr.logout("boss"));
+            } else {
+                assertDoesNotThrow(() -> mgr.logout("boss"));
+            }
+            verify(cookieService).clearCookieByPlatform("boss", "manual logout");
+            verify(cookieService).getCookieByPlatform("boss");
+            assertFalse(mgr.hasSavedSession("boss"));
+        } finally {
             mgr.destroy();
         }
     }

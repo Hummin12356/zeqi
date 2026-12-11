@@ -14,6 +14,9 @@ import com.zeqi.application.service.Job51Service;
 import com.zeqi.worker.boss.BossConfig;
 import com.zeqi.worker.job51.Job51Config;
 import com.zeqi.worker.liepin.LiepinConfig;
+import com.zeqi.worker.manager.BrowserLauncherResolver;
+import com.zeqi.worker.manager.BrowserLauncherResolver.BrowserEngineMode;
+import com.zeqi.worker.manager.BrowserLauncherResolver.BrowserProxyMode;
 import com.zeqi.worker.utils.CollectionLimitPolicy;
 import com.zeqi.worker.zhilian.ZhilianConfig;
 import jakarta.annotation.PostConstruct;
@@ -39,6 +42,13 @@ public class ConfigService {
     public static final String DISCLAIMER_CURRENT_VERSION = "v1";
     public static final String KEY_DISCLAIMER_ACCEPTED_VERSION = "DISCLAIMER_ACCEPTED_VERSION";
     public static final String KEY_DISCLAIMER_ACCEPTED_AT = "DISCLAIMER_ACCEPTED_AT";
+    public static final String KEY_BROWSER_ENGINE_MODE = "BROWSER_ENGINE_MODE";
+    public static final String KEY_BROWSER_CUSTOM_PATH = "BROWSER_CUSTOM_PATH";
+    public static final String KEY_BROWSER_PROXY_MODE = "BROWSER_PROXY_MODE";
+    public static final BrowserSettingsSnapshot DEFAULT_BROWSER_SETTINGS =
+            new BrowserSettingsSnapshot(BrowserEngineMode.BUNDLED_FIRST, "", BrowserProxyMode.DIRECT);
+
+    public record BrowserSettingsSnapshot(BrowserEngineMode engineMode, String customPath, BrowserProxyMode proxyMode) {}
 
     private final ConfigMapper configMapper;
     private final LiepinService liepinService;
@@ -207,6 +217,11 @@ public class ConfigService {
         }
         if (AiAdvisorService.CFG_CONCURRENCY.equals(key) && !advisorPolicySave) {
             throw new IllegalArgumentException("请从 AI 参谋策略设置调整并发数");
+        }
+        if (KEY_BROWSER_ENGINE_MODE.equalsIgnoreCase(key)
+                || KEY_BROWSER_CUSTOM_PATH.equalsIgnoreCase(key)
+                || KEY_BROWSER_PROXY_MODE.equalsIgnoreCase(key)) {
+            throw new IllegalArgumentException("请从系统设置的「采集浏览器与网络」面板修改浏览器与代理配置");
         }
     }
 
@@ -422,6 +437,41 @@ public class ConfigService {
                 saved -> {
                     CollectionLimitPolicy.setUnrestrictedPlatformLimitsEnabled(unrestricted);
                     log.warn("外站采集/投递安全上限模式已切换: unrestricted={}", unrestricted);
+                }
+        );
+    }
+
+    public BrowserSettingsSnapshot getBrowserSettingsSnapshot() {
+        Map<String, String> saved = getConfigValues(
+                List.of(KEY_BROWSER_ENGINE_MODE, KEY_BROWSER_CUSTOM_PATH, KEY_BROWSER_PROXY_MODE));
+        String path = saved.get(KEY_BROWSER_CUSTOM_PATH);
+        return new BrowserSettingsSnapshot(
+                BrowserEngineMode.parse(saved.get(KEY_BROWSER_ENGINE_MODE)),
+                path == null ? "" : path.trim(),
+                BrowserProxyMode.parse(saved.get(KEY_BROWSER_PROXY_MODE)));
+    }
+
+    /**
+     * 仅保存本次提交的字段。在写事务内读取其余字段，避免覆盖其他窗口刚保存的设置。
+     */
+    public void updateBrowserSettings(BrowserEngineMode engineMode, String customPath, BrowserProxyMode proxyMode) {
+        ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::lockConfigWrites,
+                () -> {
+                    BrowserSettingsSnapshot saved = getBrowserSettingsSnapshot();
+                    BrowserEngineMode nextMode = engineMode != null ? engineMode : saved.engineMode();
+                    boolean updatePath = customPath != null && !customPath.isBlank();
+                    String nextPath = updatePath ? customPath : saved.customPath();
+                    if (updatePath || engineMode == BrowserEngineMode.CUSTOM) {
+                        nextPath = BrowserLauncherResolver.validateCustomBrowserPath(nextPath).toString();
+                    }
+                    if ((engineMode != null && !upsertConfig(KEY_BROWSER_ENGINE_MODE, nextMode.name()))
+                            || (updatePath && !upsertConfig(KEY_BROWSER_CUSTOM_PATH, nextPath))
+                            || (proxyMode != null && !upsertConfig(KEY_BROWSER_PROXY_MODE, proxyMode.name()))) {
+                        throw new IllegalStateException("未能保存浏览器与代理配置，请重试");
+                    }
+                    return null;
                 }
         );
     }

@@ -7,6 +7,7 @@ import { ArrowRight, Check, ChevronDown, Loader2, MapPin, ShieldAlert, SlidersHo
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { CommuteOriginField } from '@/app/components/CommuteOriginField'
 
 export type PersonalBaselineData = {
   userDegree: string
@@ -277,6 +278,14 @@ export default function PersonalBaselineCard({
                       className="h-8 text-xs bg-white dark:bg-white/5 privacy-mask"
                     />
                   </div>
+                </div>
+                <div className="pt-2 border-t border-slate-200/70 dark:border-white/10">
+                  <CommuteOriginField
+                    city={homeCity}
+                    preferredDistricts={districtsDraft.split(/[,，、\s]+/).map((s) => s.trim()).filter(Boolean)}
+                    compact
+                    showMapShortcut
+                  />
                 </div>
                 <div className="flex flex-wrap gap-1.5 pt-0.5">
                   {REMOTE_OPTS.map((opt) => {

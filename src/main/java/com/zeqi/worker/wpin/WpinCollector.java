@@ -212,6 +212,7 @@ public class WpinCollector {
         private int newJobCount;
         private int detailFetchedCount;
         private boolean riskPaused;
+        private boolean loginExpired;
         private String riskVerifyUrl;
         private String summaryMessage;
     }
@@ -649,6 +650,7 @@ public class WpinCollector {
 
         if (!playwrightManager.ensureLoggedInOrWake(ScoringModels.PLATFORM_WPIN)) {
             return CollectionResult.builder()
+                    .loginExpired(true)
                     .summaryMessage("请先登录外聘网账号后再启动采集")
                     .build();
         }
@@ -856,11 +858,15 @@ public class WpinCollector {
                 summary = String.format("外聘网采集完成：扫描 %d 岗（新增 %d 岗，补全详情 %d 岗）",
                         scanned, newlyInserted, detailFetched);
             }
+            if (!loginExpired && !riskPaused) {
+                playwrightManager.trySyncRotatedCookies(ScoringModels.PLATFORM_WPIN, "scan completed");
+            }
             return CollectionResult.builder()
                     .scannedCount(scanned)
                     .newJobCount(newlyInserted)
                     .detailFetchedCount(detailFetched)
                     .riskPaused(riskPaused)
+                    .loginExpired(loginExpired)
                     .riskVerifyUrl(riskVerifyUrl)
                     .summaryMessage(summary)
                     .build();

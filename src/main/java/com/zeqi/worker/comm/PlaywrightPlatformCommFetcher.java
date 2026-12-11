@@ -1691,11 +1691,17 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_WPIN -> isWpinLoginOrVerifyUrl(url);
             default -> false;
         };
-        if (login && ScoringModels.PLATFORM_WPIN.equals(platform)) playwrightManager.invalidateWpinLogin();
+        if (login && playwrightManager != null) {
+            if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
+                playwrightManager.invalidateWpinLogin();
+            } else {
+                playwrightManager.markLoginExpired(toManagerPlatformKey(platform));
+            }
+        }
         return login ? FetchedJobDetail.notLoggedIn(label + "登录态已失效，请重新登录后再试") : null;
     }
 
-    private static FetchedCommBatch checkSyncPage(String platform, Page page) {
+    private FetchedCommBatch checkSyncPage(String platform, Page page) {
         String url = safeUrl(page);
         String label = ScoringModels.platformLabel(platform);
         if (!isAllowedDetailUrl(platform, url)) return missingList(platform);
@@ -1710,6 +1716,13 @@ public class PlaywrightPlatformCommFetcher implements PlatformCommFetcher {
             case ScoringModels.PLATFORM_WPIN -> isWpinLoginOrVerifyUrl(url);
             default -> false;
         };
+        if (needsLogin && playwrightManager != null) {
+            if (ScoringModels.PLATFORM_WPIN.equals(platform)) {
+                playwrightManager.invalidateWpinLogin();
+            } else {
+                playwrightManager.markLoginExpired(toManagerPlatformKey(platform));
+            }
+        }
         return needsLogin ? FetchedCommBatch.skippedNotLoggedIn(platform, label + "登录已失效，请重新登录后再同步") : null;
     }
 

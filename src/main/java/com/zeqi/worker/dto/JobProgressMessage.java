@@ -18,7 +18,7 @@ public class JobProgressMessage {
     private String platform;
 
     /**
-     * 消息类型 (info, progress, success, error, warning)
+     * 消息类型 (info, progress, success, error, warning, login_expired)
      */
     private String type;
 
@@ -75,5 +75,9 @@ public class JobProgressMessage {
      */
     public static JobProgressMessage warning(String platform, String message) {
         return new JobProgressMessage(platform, "warning", message, null, null, System.currentTimeMillis());
+    }
+
+    public static JobProgressMessage loginExpired(String platform, String message) {
+        return new JobProgressMessage(platform, "login_expired", message, null, null, System.currentTimeMillis());
     }
 }

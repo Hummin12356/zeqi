@@ -132,9 +132,17 @@ public class ZeQiRuntimeProperties {
         return resolveWorkDir();
     }
 
-    /** 抓岗自动化浏览器持久化 profile 目录（含各平台登录态） */
+    /** 首次安装的默认 Chromium 资料目录，也是旧版所有内核共用的资料目录。 */
     public Path resolveBrowserDataDir() {
         return resolveDataRoot().resolve("browser-data").toAbsolutePath().normalize();
+    }
+
+    /** 内核默认目录。运行中的目录还取决于旧资料目录的内核归属。 */
+    public Path resolveBrowserDataDir(com.zeqi.worker.manager.BrowserLauncherResolver.BrowserSource source) {
+        String dirName = source != null
+                ? source.getProfileDirName()
+                : com.zeqi.worker.manager.BrowserLauncherResolver.BrowserSource.BUNDLED_CHROME.getProfileDirName();
+        return resolveDataRoot().resolve(dirName).toAbsolutePath().normalize();
     }
 
     /** DEV 模式 --app= 主界面独立窗口的专用轻量 profile（与抓岗 browser-data 严格隔离，避免锁冲突） */
@@ -180,6 +188,15 @@ public class ZeQiRuntimeProperties {
             return resolveDataRoot().resolve("logs").resolve("zeqi.log").toAbsolutePath().normalize();
         }
         return resolveWorkDir().resolve("target").resolve("logs").resolve("zeqi.log").toAbsolutePath().normalize();
+    }
+
+    /** 桌面壳启动日志路径（仅 Tauri 桌面壳存在，开发态/脚本/Docker 下按存在性可选读取） */
+    public Path resolveLauncherLogFile() {
+        Path logParent = resolveLogFile().getParent();
+        if (logParent != null) {
+            return logParent.resolve("launcher.log").toAbsolutePath().normalize();
+        }
+        return resolveDataRoot().resolve("logs").resolve("launcher.log").toAbsolutePath().normalize();
     }
 
     /**

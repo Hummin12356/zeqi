@@ -502,8 +502,24 @@ if ($IsFull) {
     & robocopy $SrcChrome $ChromeOut /E /XJ /XD Installer SetupMetrics Temp /XF new_chrome.exe old_chrome.exe /NFL /NDL /NJH /NJS /NC /NS | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "复制开源 Chromium 失败 (robocopy exit=$LASTEXITCODE)" }
     Assert-ChromiumSource $ChromeOut $requiredMajor
-    & $NodeExe (Join-Path $PSScriptRoot 'verify-bundled-chromium.cjs') (Join-Path $DriverDir 'package') (Join-Path $ChromeOut 'chrome.exe')
+    $StagedChromeExe = Join-Path $ChromeOut 'chrome.exe'
+    & $NodeExe (Join-Path $PSScriptRoot 'verify-bundled-chromium.cjs') (Join-Path $DriverDir 'package') $StagedChromeExe
     if ($LASTEXITCODE -ne 0) { throw '内置 Chromium 启动或许可校验失败' }
+    # Chromium 在 browser.close() 后可能仍有 helper/crashpad 子进程短暂占用 .pak 句柄，
+    # 等待当前暂存目录内的 chrome.exe 子进程完全退出后再执行压缩，避免 Compress-Archive 读锁冲突。
+    $chromeWaitDeadline = [DateTime]::UtcNow.AddSeconds(15)
+    while ([DateTime]::UtcNow -lt $chromeWaitDeadline) {
+        $lingeringChrome = @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.ExecutablePath -ieq $StagedChromeExe })
+        if ($lingeringChrome.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 300
+    }
+    $remainingChrome = @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -ieq $StagedChromeExe })
+    foreach ($proc in $remainingChrome) {
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    if ($remainingChrome.Count -gt 0) { Start-Sleep -Milliseconds 500 }
 } else {
     Write-Host "`n[7/7] 轻量版开发包：跳过内置浏览器" -ForegroundColor Yellow
 }

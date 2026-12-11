@@ -34,6 +34,7 @@ class PlaywrightManagerZhilianLoginTest {
         when(loc.count()).thenReturn(1);
         when(loc.isVisible(any(Locator.IsVisibleOptions.class))).thenReturn(true);
         when(loc.textContent()).thenReturn(text);
+        when(loc.textContent(any(Locator.TextContentOptions.class))).thenReturn(text);
         return loc;
     }
 
@@ -43,6 +44,7 @@ class PlaywrightManagerZhilianLoginTest {
         when(loc.count()).thenReturn(1);
         when(loc.isVisible(any(Locator.IsVisibleOptions.class))).thenReturn(false);
         when(loc.textContent()).thenReturn(text);
+        when(loc.textContent(any(Locator.TextContentOptions.class))).thenReturn(text);
         return loc;
     }
 
@@ -251,12 +253,20 @@ class PlaywrightManagerZhilianLoginTest {
         pm.setContextForTest(ctx);
         pm.setZhilianPageForTest(primary);
 
-        if (clearFails) assertThrows(RuntimeException.class, pm::clearZhilianCookies);
-        else pm.clearZhilianCookies();
+        if (clearFails) assertThrows(RuntimeException.class, () -> pm.logout("zhilian"));
+        else pm.logout("zhilian");
         // 模拟清理失败或旧标签页重新带回原值。
         pm.checkZhilianLoginStatus(primary);
         assertFalse(pm.isLoggedIn("zhilian"));
 
+        if (clearFails) {
+            when(ctx.cookies()).thenReturn(List.of(cookie("at", "fresh-fixture", ".zhaopin.com", future)));
+            pm.checkZhilianLoginStatus(primary);
+            assertFalse(pm.isLoggedIn("zhilian"), "清理尚未确认完成时不能被页面被动恢复登录");
+            doNothing().when(ctx).clearCookies(any(BrowserContext.ClearCookiesOptions.class));
+            assertTrue(Boolean.TRUE.equals(org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    pm, "prepareExpiredSessionLogin", "zhilian")));
+        }
         when(ctx.cookies()).thenReturn(List.of(cookie("at", "fresh-fixture", ".zhaopin.com", future)));
         pm.checkZhilianLoginStatus(primary);
         assertTrue(pm.isLoggedIn("zhilian"));

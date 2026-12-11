@@ -571,16 +571,9 @@ public class LiepinController {
     public ResponseEntity<Map<String, Object>> logoutLiepin() {
         Map<String, Object> response = new HashMap<>();
         try {
-            cookieService.clearCookieByPlatform("liepin", "manual logout");
-            try {
-                playwrightManager.clearLiepinCookies();
-            } catch (Exception e) {
-                log.warn("清理猎聘上下文Cookie时发生异常，但不影响退出流程: {}", e.getMessage());
-            }
-            playwrightManager.setLoginStatus("liepin", false);
-
+            playwrightManager.logout("liepin");
             response.put("success", true);
-            response.put("message", "猎聘已退出登录，数据库Cookie和上下文Cookie均已清理");
+            response.put("message", "猎聘已退出登录并清除本机登录状态");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("猎聘退出登录失败", e);

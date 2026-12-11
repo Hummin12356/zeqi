@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.JobTrackService.TrackIdScope;
 import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
-import com.zeqi.application.service.CookieService;
 import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import com.zeqi.worker.dto.JobProgressMessage;
 import com.zeqi.worker.manager.PlaywrightManager;
@@ -42,7 +41,6 @@ public class BossController {
 
     private final BossJobService bossJobService;
     private final PlaywrightManager playwrightManager;
-    private final CookieService cookieService;
     private final BossMonitorScheduler bossMonitorScheduler;
 
     private final List<SseEmitter> bossProgressEmitters = new CopyOnWriteArrayList<>();
@@ -108,8 +106,8 @@ public class BossController {
             if (!playwrightManager.ensureLoggedInOrWake("boss")) {
                 response.put("success", false);
                 response.put("message", playwrightManager.isPlatformReady("boss")
-                        ? "本地 Boss 登录态已失效，已在受控浏览器打开登录页，请扫码后重试"
-                        : "请先登录Boss直聘");
+                        ? "Boss 登录已失效，请点击「去登录 Boss」，扫码后重试"
+                        : "请先点击「去登录 Boss」扫码登录");
                 response.put("status", "not_logged_in");
                 return ResponseEntity.badRequest().body(response);
             }
@@ -203,15 +201,9 @@ public class BossController {
     public ResponseEntity<Map<String, Object>> logoutBoss() {
         Map<String, Object> response = new HashMap<>();
         try {
-            cookieService.clearCookieByPlatform("boss", "manual logout");
-            try { 
-                playwrightManager.clearBossCookies(); 
-            } catch (Exception e) { 
-                log.warn("清理Boss上下文Cookie异常: {}", e.getMessage()); 
-            }
-            playwrightManager.setLoginStatus("boss", false);
+            playwrightManager.logout("boss");
             response.put("success", true);
-            response.put("message", "Boss已退出登录，数据库Cookie和上下文Cookie均已清理");
+            response.put("message", "Boss 直聘已退出登录并清除本机登录状态");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             log.error("退出登录失败", e);

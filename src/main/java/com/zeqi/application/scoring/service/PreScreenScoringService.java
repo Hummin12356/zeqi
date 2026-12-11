@@ -1257,12 +1257,17 @@ public class PreScreenScoringService {
         return scoredDimension(ScoringModels.DIM_SALARY_FIT, finalScore, "HIGH", reason);
     }
 
+    private static final String NON_WORK_REMOTE_SUFFIX =
+            "(?!\\s*(?:进行|参加|完成)?\\s*(?:视频面试|面试|笔试|技术支持|协助|运维|控制|监控))";
     private static final Pattern REMOTE_WORK_PATTERN = Pattern.compile(
-            "(?:远程办公|居家办公|远程工作|(?:全|纯|可|支持)远程)"
-                    + "(?!\\s*(?:进行|参加|完成)?\\s*(?:视频面试|面试|笔试|技术支持|协助|运维|控制|监控))|\\b(?i:wfh)\\b");
+            "(?:远程办公|居家办公|远程工作|(?:全|纯|可|支持)远程)" + NON_WORK_REMOTE_SUFFIX + "|\\b(?i:wfh)\\b");
+    private static final Pattern FULL_REMOTE_WORK_PATTERN = Pattern.compile(
+            "(?:全|纯|完全|100\\s*[%％])\\s*远程(?:办公|工作)?+" + NON_WORK_REMOTE_SUFFIX
+                    + "|(?<!not )(?<!not a )(?<!no )\\b(?:fully[ -]+|100\\s*%\\s*)remote\\b"
+                    + "(?!\\s+(?:video\\s+)?(?:interview|screening|test|assessment|technical support))");
 
-    private static boolean hasRemoteWorkSignal(String text) {
-        var matcher = REMOTE_WORK_PATTERN.matcher(text);
+    private static boolean hasRemoteWorkSignal(String text, Pattern pattern) {
+        var matcher = pattern.matcher(text);
         while (matcher.find()) {
             if (!isPrecededByNegation(text, matcher.start())) return true;
         }
@@ -1273,6 +1278,19 @@ public class PreScreenScoringService {
         return Arrays.stream(text.split("[/·,，、()（）\\[\\]【】]+"))
                 .map(String::trim)
                 .anyMatch(segment -> "远程".equals(segment) || "remote".equalsIgnoreCase(segment));
+    }
+
+    static boolean isExplicitlyFullRemote(BossJobDataEntity job) {
+        String location = safe(job.getLocation());
+        String address = safe(job.getCompanyAddress());
+        String text = String.join("\n", location, address, safe(job.getJobName()),
+                safe(job.getJobLabels()), safe(job.getJobDescription())).toLowerCase(Locale.ROOT);
+        if (containsPositiveTerm(text, "混合办公") || matchesTerm(text, "hybrid")) {
+            return false;
+        }
+        return listsRemoteLocation(location) || listsRemoteLocation(address)
+                || "远程办公".equals(location) || "居家办公".equals(location)
+                || hasRemoteWorkSignal(text, FULL_REMOTE_WORK_PATTERN);
     }
 
     private DimensionScore scoreLocationFit(
@@ -1293,7 +1311,8 @@ public class PreScreenScoringService {
 
         String fullLoc = (loc + " " + addr).toLowerCase(Locale.ROOT);
         String remoteContext = String.join("\n", loc, addr, title, labelsStr, jd);
-        boolean isFullRemote = listsRemoteLocation(loc) || listsRemoteLocation(addr) || hasRemoteWorkSignal(remoteContext);
+        boolean isFullRemote = listsRemoteLocation(loc) || listsRemoteLocation(addr)
+                || hasRemoteWorkSignal(remoteContext, REMOTE_WORK_PATTERN);
         boolean isHybrid = containsPositiveTerm(remoteContext, "混合办公") || matchesTerm(remoteContext, "hybrid");
         boolean onsiteOnly = "ONSITE_ONLY".equals(profile.getRemotePreference());
         if (loc.isBlank() && addr.isBlank() && (!isFullRemote || onsiteOnly)) {

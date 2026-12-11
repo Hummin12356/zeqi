@@ -853,6 +853,7 @@ public class MarketInsightService {
                 includeInactive,
                 windowDays,
                 profile,
+                location,
                 refNow,
                 preScreenGradesByJobKey,
                 preScreenScoresByJobKey,
@@ -998,6 +999,7 @@ public class MarketInsightService {
                 includeInactive,
                 windowDays,
                 profile,
+                location,
                 refNow,
                 compositeGradesByPlatformAndKey,
                 compositeScoresByPlatformAndKey,
@@ -1406,6 +1408,7 @@ public class MarketInsightService {
             boolean includeInactive,
             int windowDays,
             PreferenceProfileDto profile,
+            String location,
             LocalDateTime refNow,
             Map<String, String> preScreenGradesByKey,
             Map<String, Double> preScreenScoresByKey,
@@ -1661,6 +1664,7 @@ public class MarketInsightService {
         GeoMapData geoMap = computeGeoMapData(
                 entries,
                 profile,
+                location,
                 gradeLookup,
                 scoreLookup,
                 refNow
@@ -2069,6 +2073,7 @@ public class MarketInsightService {
     private GeoMapData computeGeoMapData(
             List<AggregatedJobEntry> entries,
             PreferenceProfileDto profile,
+            String location,
             Map<String, String> gradeLookup,
             Map<String, Double> scoreLookup,
             LocalDateTime refNow
@@ -2169,7 +2174,9 @@ public class MarketInsightService {
             centerLng = Math.round((sumLng / coordCount) * 1_000_000.0) / 1_000_000.0;
             centerLat = Math.round((sumLat / coordCount) * 1_000_000.0) / 1_000_000.0;
         } else {
-            GeoLocationService.GeoPoint fallbackCenter = GeoLocationService.lookupCityCenter(homeCity);
+            String filteredCity = GeoLocationService.extractDomesticCity(location);
+            GeoLocationService.GeoPoint fallbackCenter = GeoLocationService.lookupCityCenter(
+                    filteredCity.isEmpty() ? homeCity : filteredCity);
             if (fallbackCenter != null) {
                 centerLng = fallbackCenter.lng();
                 centerLat = fallbackCenter.lat();

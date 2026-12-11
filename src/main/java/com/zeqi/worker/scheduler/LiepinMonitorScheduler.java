@@ -452,9 +452,24 @@ public class LiepinMonitorScheduler {
                 lastNewJobCount = summary.newJobCount();
                 lastQualifiedNewJobCount = summary.qualifiedNewJobCount();
                 lastDeliveredCount = summary.deliveredCount();
+                if (summary.hitLoginExpired() && !summary.hitSecurityVerify()) {
+                    lastMessage = "猎聘登录态已失效，请重新登录";
+                    if ("SCHEDULED".equalsIgnoreCase(triggerSource) && notificationRhythmService != null) {
+                        notificationRhythmService.onPlatformAlertAsync(
+                                PLATFORM,
+                                com.zeqi.application.notification.dto.NotificationModels.EVENT_LOGIN_EXPIRED,
+                                "猎聘定时监控检测到登录态已失效，请打开本机择栖重新登录猎聘。");
+                    }
+                    if (Boolean.TRUE.equals(config.getMonitorEnabled())) {
+                        scheduleNext(config.getMonitorIntervalMinutes());
+                    } else {
+                        nextScanAt = null;
+                    }
+                    return;
+                }
                 if (summary.hitSecurityVerify()) {
                     pausedByRisk = true;
-                    pauseReason = "触发猎聘安全验证或登录过期，已自动暂停监控，请完成后点击「立即恢复快扫」";
+                    pauseReason = "触发猎聘安全验证，已自动暂停监控，请完成后点击「立即恢复快扫」";
                     lastMessage = pauseReason;
                     nextScanAt = null;
                     if (notificationRhythmService != null) {

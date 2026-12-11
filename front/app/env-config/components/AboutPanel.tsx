@@ -2,8 +2,10 @@
 
 import { useEffect, useState } from 'react'
 import {
+  Activity,
   Check,
   Copy,
+  FileArchive,
   FileText,
   MessageSquare,
   RefreshCw,
@@ -11,7 +13,9 @@ import {
 } from 'lucide-react'
 import BrandLogo from '@/app/components/BrandLogo'
 import ChangelogModal from '@/app/components/ChangelogModal'
+import DiagnosticsModal, { type DiagnosticsModalTab } from './DiagnosticsModal'
 import { API_BASE } from '@/lib/api'
+import { copyFreshText } from '@/lib/copy-fresh-text'
 import { BRAND, formatVersionTag } from '@/lib/brand'
 import { triggerUpdateCheck, type UpdateStatusDto } from '@/lib/updater'
 import { createTimeoutSignal } from '@/lib/utils'
@@ -48,6 +52,9 @@ export default function AboutPanel() {
   const [backendVersion, setBackendVersion] = useState<string | null>(null)
   const [backendBuildTime, setBackendBuildTime] = useState<string | null>(null)
   const [copiedDiag, setCopiedDiag] = useState(false)
+  const [copyError, setCopyError] = useState<string | null>(null)
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false)
+  const [diagnosticsTab, setDiagnosticsTab] = useState<DiagnosticsModalTab>('self-check')
 
   useEffect(() => {
     const controller = new AbortController()
@@ -99,23 +106,47 @@ export default function AboutPanel() {
     }
   }
 
-  const handleCopyDiagnostics = async () => {
-    const lines = [
-      `品牌：${BRAND.name} (${BRAND.englishName}) · ${BRAND.slogan}`,
-      `仓库：${BRAND.repoUrl}`,
-      `前端版本：${frontendTag}`,
-      `后端版本：${backendTag ?? '未连接'}`,
-      `服务状态：${healthLabel}`,
-      ...(formattedBuildTime ? [`构建时间：${formattedBuildTime}`] : []),
-      `采样时间：${new Date().toLocaleString('zh-CN')}`,
-    ]
+  const loadDiagnosticsText = async () => {
+    let textToCopy = ''
     try {
-      await navigator.clipboard.writeText(lines.join('\n'))
+      const res = await fetch(`${API_BASE}/api/diagnostics/summary`, { cache: 'no-store' })
+      const json = await res.json().catch(() => ({}))
+      if (res.ok && json.success && typeof json.markdown === 'string' && json.markdown.trim()) {
+        textToCopy = json.markdown
+      }
+    } catch {
+      // 后端不可达时自动回退为本地静态版本信息
+    }
+    if (!textToCopy) {
+      const lines = [
+        `品牌：${BRAND.name} (${BRAND.englishName}) · ${BRAND.slogan}`,
+        `仓库：${BRAND.repoUrl}`,
+        `前端版本：${frontendTag}`,
+        `后端版本：${backendTag ?? '未连接'}`,
+        `服务状态：${healthLabel}`,
+        ...(formattedBuildTime ? [`构建时间：${formattedBuildTime}`] : []),
+        `采样时间：${new Date().toLocaleString('zh-CN')}`,
+      ]
+      textToCopy = lines.join('\n')
+    }
+    return textToCopy
+  }
+
+  const handleCopyDiagnostics = async () => {
+    setCopyError(null)
+    setCopiedDiag(false)
+    try {
+      await copyFreshText(loadDiagnosticsText)
       setCopiedDiag(true)
       setTimeout(() => setCopiedDiag(false), 1800)
     } catch {
-      // 忽略剪贴板权限异常
+      setCopyError('复制失败，请检查浏览器的剪贴板权限后重试。')
     }
+  }
+
+  const openDiagnostics = (tab: DiagnosticsModalTab) => {
+    setDiagnosticsTab(tab)
+    setDiagnosticsOpen(true)
   }
 
   const cardSurface =
@@ -188,14 +219,35 @@ export default function AboutPanel() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void handleCopyDiagnostics()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-slate-200/90 dark:border-white/12 bg-slate-50/80 dark:bg-white/[0.05] px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors shrink-0 cursor-pointer"
-          >
-            {copiedDiag ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-            <span>{copiedDiag ? '已复制' : '复制诊断信息'}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => openDiagnostics('self-check')}
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-primary/35 bg-primary/[0.08] px-3.5 text-xs font-medium text-primary hover:bg-primary/[0.14] transition-colors cursor-pointer"
+            >
+              <Activity className="h-3.5 w-3.5" />
+              <span>一键运行体检</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openDiagnostics('bundle')}
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-slate-200/90 dark:border-white/12 bg-slate-50/80 dark:bg-white/[0.05] px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              <FileArchive className="h-3.5 w-3.5" />
+              <span>导出脱敏诊断包</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleCopyDiagnostics()}
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-slate-200/90 dark:border-white/12 bg-slate-50/80 dark:bg-white/[0.05] px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              {copiedDiag ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{copiedDiag ? '已复制' : '复制诊断信息'}</span>
+            </button>
+            {copyError && <p role="alert" className="basis-full text-xs text-rose-700 dark:text-rose-300">{copyError}</p>}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
@@ -285,6 +337,12 @@ export default function AboutPanel() {
           version: backendVersion,
           buildTime: backendBuildTime,
         }}
+      />
+
+      <DiagnosticsModal
+        open={diagnosticsOpen}
+        initialTab={diagnosticsTab}
+        onClose={() => setDiagnosticsOpen(false)}
       />
     </div>
   )

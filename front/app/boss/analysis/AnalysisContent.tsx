@@ -69,6 +69,8 @@ import type { AnalysisTask, QueueSummary } from "./AiDeepReportPanel"
 import { enqueueAnalysisGroups, isActiveAnalysisTask, jobTrackKey, mergeAnalysisTasks } from "@/lib/analysis-tasks"
 import { type ApplicationTracker, trackerStageMeta } from "./ApplicationTrackerBar"
 import { API_BASE } from "@/lib/api"
+import { useCommuteOriginStore, type CommuteOriginSummary } from "@/lib/commute-origin"
+import { CommuteOriginQuickDialog } from "@/app/components/CommuteOriginField"
 import { handleControlledJobLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { createSSEWithBackoff } from "@/lib/sse"
@@ -86,6 +88,8 @@ type PagedResult = {
   page: number
   size: number
   sortBy?: string
+  hasDistanceResults?: boolean | null
+  distanceOrigin?: CommuteOriginSummary | null
   gradeCounts?: Record<string, number>
   unseenCount?: number
   ignoredCount?: number
@@ -98,6 +102,8 @@ type PagedResult = {
   sourceKeywordCounts?: Array<{ name: string; count: number }>
   sourceCounts?: Record<string, number>
 }
+
+export type JobListSort = "score" | "ai_score" | "freshness" | "latest" | "salary" | "deadline" | "distance"
 
 export type BossFilterState = {
   statuses: string[]
@@ -291,6 +297,9 @@ const AnalysisContent = memo(function AnalysisContent({
   onFiltersChange,
   onDataMutated,
   onNavigateToJobs,
+  jobSort,
+  onJobSortChange,
+  onOpenCommuteMap,
   externalGradesIntent,
   externalRefreshSignal = 0,
   focusJobId = null,
@@ -310,6 +319,9 @@ const AnalysisContent = memo(function AnalysisContent({
   onFiltersChange?: (next: BossFilterState) => void
   onDataMutated?: () => void
   onNavigateToJobs?: (intent: { location?: string; keyword?: string; grades?: string[]; filters?: BossFilterState; observationFilter?: "DEFAULT" | "ALL" }) => void
+  jobSort?: JobListSort
+  onJobSortChange?: (sort: JobListSort) => void
+  onOpenCommuteMap?: () => void
   externalGradesIntent?: { grades: string[]; seq: number; observationFilter?: "DEFAULT" | "ALL" } | null
   externalRefreshSignal?: number
   focusJobId?: number | null
@@ -383,7 +395,13 @@ const AnalysisContent = memo(function AnalysisContent({
   const [actionNotice, setActionNotice] = useState<{ success: boolean; text: string; privacyText?: string } | null>(null)
 
   // 推荐清单专属视图筛选
-  const [sortBy, setSortBy] = useState<"score" | "ai_score" | "freshness" | "latest" | "salary" | "deadline">("score")
+  const [localJobSort, setLocalJobSort] = useState<JobListSort>("score")
+  const sortBy = jobSort ?? localJobSort
+  const setSortBy = onJobSortChange ?? setLocalJobSort
+  const commuteStore = useCommuteOriginStore()
+  const [resolvedDistanceOrigin, setResolvedDistanceOrigin] = useState<CommuteOriginSummary | null>(null)
+  const [hasDistanceResults, setHasDistanceResults] = useState<boolean | null>(null)
+  const [showCommuteDialog, setShowCommuteDialog] = useState(false)
   const [soeRecruitmentType, setSoeRecruitmentType] = useState<"" | "CAMPUS" | "SOCIAL" | "INTERN">("")
   const [soeEntryType, setSoeEntryType] = useState<"" | "JOB" | "NOTICE">("")
   const [soeMajorDraft, setSoeMajorDraft] = useState("")
@@ -660,7 +678,24 @@ const AnalysisContent = memo(function AnalysisContent({
       setChartRefreshSignal((n) => n + 1)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterHeadhunter, statusesKey, sourceKeyword, sourceFilter, viewMode, sortBy, gradesKey, observationFilter, hideVetoed, activeHrOnly, freshOnly, changedOnly, trackerFilter, selectedTrackId, soeRecruitmentType, soeEntryType, soeMajorFilter, soeUnexpiredOnly])
+  }, [filterHeadhunter, statusesKey, sourceKeyword, sourceFilter, viewMode,
+    gradesKey, observationFilter, hideVetoed, activeHrOnly, freshOnly, changedOnly, trackerFilter, selectedTrackId,
+    soeRecruitmentType, soeEntryType, soeMajorFilter, soeUnexpiredOnly])
+
+  // 切换列表排序或更新常驻点时仅重拉岗位列表，不触发行情大盘图表冗余刷新
+  const prevListSortSigRef = useRef<string | null>(null)
+  useEffect(() => {
+    const originRev = sortBy === "distance" && platform !== "wpin" ? commuteStore.revision : 0
+    const sig = `${sortBy}|${originRev}`
+    if (prevListSortSigRef.current === null) {
+      prevListSortSigRef.current = sig
+      return
+    }
+    if (prevListSortSigRef.current === sig) return
+    prevListSortSigRef.current = sig
+    if (showJobs) loadList(1, latestViewRef.current.size, latestViewRef.current.filters)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sortBy, commuteStore.revision, platform, showJobs])
 
   const formatDateOnly = (s?: string) => {
     if (!s) return "-"
@@ -717,7 +752,7 @@ const AnalysisContent = memo(function AnalysisContent({
     const params = buildFilterParams(f)
     params.set("page", String(toPage))
     params.set("size", String(toSize))
-    params.set("sortBy", view.sortBy)
+    params.set("sortBy", view.sortBy === "distance" && platform === "wpin" ? "score" : view.sortBy)
     params.set("observationFilter", view.observationFilter)
     if (view.selectedGrades.length) params.set("grades", view.selectedGrades.join(","))
     if (view.hideVetoed) params.set("hideVetoed", "true")
@@ -745,6 +780,8 @@ const AnalysisContent = memo(function AnalysisContent({
       })
       const resolvedPage = data.page || toPage
       setItems(filteredItems)
+      setHasDistanceResults(data.hasDistanceResults ?? null)
+      setResolvedDistanceOrigin(data.distanceOrigin ?? null)
       setTotal(data.total || 0)
       setPage(resolvedPage)
       setInputPage(resolvedPage)
@@ -769,6 +806,8 @@ const AnalysisContent = memo(function AnalysisContent({
       setSelectedIds((prev) => prev.filter((id) => pageIdSet.has(id)))
     } catch (e) {
       if (reqId === listReqSeqRef.current) {
+        setHasDistanceResults(null)
+        setResolvedDistanceOrigin(null)
         console.error("fetch recommendations failed", e)
       }
     } finally {
@@ -1398,7 +1437,7 @@ const AnalysisContent = memo(function AnalysisContent({
       setExporting(true)
       const view = latestViewRef.current
       const baseParams = buildFilterParams(view.filters)
-      baseParams.set("sortBy", view.sortBy)
+      baseParams.set("sortBy", view.sortBy === "distance" ? "score" : view.sortBy)
       baseParams.set("observationFilter", view.observationFilter)
       if (view.selectedGrades.length) baseParams.set("grades", view.selectedGrades.join(","))
       if (view.hideVetoed) baseParams.set("hideVetoed", "true")
@@ -2348,7 +2387,7 @@ const AnalysisContent = memo(function AnalysisContent({
                     <Select
                       aria-label="列表排序方式"
                       value={sortBy}
-                      onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
+                      onChange={(e) => setSortBy(e.target.value as JobListSort)}
                       className="h-7 w-[124px] rounded-full border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs"
                     >
                       <option value="score">规则分 ↓</option>
@@ -2357,8 +2396,50 @@ const AnalysisContent = memo(function AnalysisContent({
                       <option value="freshness">新鲜度 ↓</option>
                       <option value="latest">最新发现 ↓</option>
                       <option value="salary">薪资 ↓</option>
+                      {platform !== "wpin" && <option value="distance">离常驻地最近</option>}
                     </Select>
                   </div>
+                  {sortBy === "distance" && platform !== "wpin" && !loadingList && (
+                    resolvedDistanceOrigin ? (
+                      <div className="inline-flex flex-wrap items-center gap-1.5 rounded-full border border-teal-500/25 bg-teal-500/[0.06] px-2.5 py-0.5 text-xs">
+                        <span className="text-foreground/90">
+                          {resolvedDistanceOrigin.source === "USER_MANUAL" || resolvedDistanceOrigin.source === "MAP_PICK" ? (
+                            <>
+                              起点：<span className="font-medium privacy-mask">{resolvedDistanceOrigin.label}</span>
+                              {resolvedDistanceOrigin.estimated && <span className="text-muted-foreground"> · 区域估算</span>}
+                            </>
+                          ) : resolvedDistanceOrigin.source === "PREFERRED_DISTRICT" ? (
+                            <span className="text-muted-foreground">按意向区「{resolvedDistanceOrigin.label}」估算</span>
+                          ) : (
+                            <span className="text-muted-foreground">
+                              按「{resolvedDistanceOrigin.city || resolvedDistanceOrigin.label}」市中心粗排
+                            </span>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowCommuteDialog(true)}
+                          className="font-medium text-teal-700 dark:text-teal-300 hover:underline cursor-pointer"
+                        >
+                          {resolvedDistanceOrigin.source === "USER_MANUAL" || resolvedDistanceOrigin.source === "MAP_PICK"
+                            ? "修改"
+                            : "设精确点"}
+                        </button>
+                      </div>
+                    ) : (
+                      <Button
+                        type="button"
+                        variant="link"
+                        className="h-7 px-1 text-xs text-teal-700 dark:text-teal-300"
+                        onClick={() => setShowCommuteDialog(true)}
+                      >
+                        设置常驻点
+                      </Button>
+                    )
+                  )}
+                  {sortBy === "distance" && platform !== "wpin" && resolvedDistanceOrigin && !loadingList && total > 0 && hasDistanceResults === false && (
+                    <span role="status" className="text-xs text-muted-foreground">当前岗位地址精度不足，暂无法比较距离</span>
+                  )}
 
                   <button
                     type="button"
@@ -3461,6 +3542,13 @@ const AnalysisContent = memo(function AnalysisContent({
                                     </>
                                   )
                                 })()}
+                                {sortBy === "distance" && platform !== "wpin" && resolvedDistanceOrigin && hasDistanceResults !== null && !loadingList && (
+                                  <span className="mt-0.5 text-[10px] leading-tight text-muted-foreground">
+                                    {typeof it.distanceKm === "number" ? (
+                                      <>直线约 <span className="privacy-mask">{it.distanceKm.toFixed(1)} km</span></>
+                                    ) : it.distanceNotApplicable ? "距离不适用" : "距离未知"}
+                                  </span>
+                                )}
                               </div>
                             </Tooltip>
                           </td>
@@ -4257,6 +4345,37 @@ const AnalysisContent = memo(function AnalysisContent({
           }}
           onStopRequested={handleStopBackgroundBatch}
           onClose={() => setBatchDeliverModal(null)}
+        />
+      )}
+      {platform !== "wpin" && (
+        <CommuteOriginQuickDialog
+          open={showCommuteDialog}
+          onClose={() => setShowCommuteDialog(false)}
+          city={location.trim() || resolvedDistanceOrigin?.city || prefHint.homeCity || ""}
+          preferredDistricts={prefHint.preferredDistricts}
+          onOpenMap={
+            onOpenCommuteMap
+              ? () => {
+                  onOpenCommuteMap()
+                  requestAnimationFrame(() => {
+                    document.getElementById(`commute-origin-${platform}`)?.focus()
+                  })
+                }
+              : undefined
+          }
+          onSaved={(saved) => {
+            setActionNotice({
+              success: true,
+              text: `已更新常驻出发点「${saved.label}」，全国内平台距离排序已同步生效`,
+              privacyText: "已更新常驻出发点，全国内平台距离排序已同步生效",
+            })
+          }}
+          onCleared={() => {
+            setActionNotice({
+              success: true,
+              text: "已清除手动常驻点，列表已切换为意向区 / 城市中心估算排序",
+            })
+          }}
         />
       )}
     </div>

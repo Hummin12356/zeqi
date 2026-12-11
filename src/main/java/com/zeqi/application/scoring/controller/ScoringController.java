@@ -37,6 +37,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -607,8 +608,14 @@ public class ScoringController {
             @RequestParam(value = "recruitmentType", required = false) String recruitmentType,
             @RequestParam(value = "entryType", required = false) String entryType,
             @RequestParam(value = "major", required = false) String major,
-            @RequestParam(value = "unexpiredOnly", required = false, defaultValue = "false") Boolean unexpiredOnly
+            @RequestParam(value = "unexpiredOnly", required = false, defaultValue = "false") Boolean unexpiredOnly,
+            @RequestParam(value = "originLng", required = false) Double originLng,
+            @RequestParam(value = "originLat", required = false) Double originLat
     ) {
+        String trimmedSortBy = sortBy == null ? "" : sortBy.trim();
+        String effectiveSortBy = exportAll && "distance".equalsIgnoreCase(trimmedSortBy) ? "score" : trimmedSortBy;
+        GeoLocationService.GeoPoint distanceOrigin = exportAll || originLng == null || originLat == null
+                ? null : new GeoLocationService.GeoPoint(originLng, originLat);
         return bossRecommendationService.listPlatformRecommendations(
                 platform,
                 splitCsv(statuses),
@@ -625,10 +632,10 @@ public class ScoringController {
                 Boolean.TRUE.equals(activeHrOnly),
                 Boolean.TRUE.equals(changedOnly),
                 Boolean.TRUE.equals(freshOnly),
-                sortBy,
+                effectiveSortBy,
                 exportAll ? 1 : page,
                 exportAll ? Integer.MAX_VALUE : size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
-                recruitmentType, entryType, major, Boolean.TRUE.equals(unexpiredOnly)
+                recruitmentType, entryType, major, Boolean.TRUE.equals(unexpiredOnly), distanceOrigin
         );
     }
 
@@ -867,6 +874,152 @@ public class ScoringController {
                 totalFromCache, totalFromAmap, totalRemaining > 0 ? "，剩余 " + totalRemaining + " 岗可继续点击补全" : "")
                 : (lastMessage != null ? lastMessage : "暂无需要补全的岗位坐标"));
         return ResponseEntity.ok(resp);
+    }
+
+    /**
+     * T-39：查询统一持久化的常驻出发点映射及当前生效起点（含四级静默降级结果，跨全部 5 个国内平台共享）
+     */
+    @GetMapping("/commute-origin")
+    public ResponseEntity<Map<String, Object>> getCommuteOrigin(
+            @RequestParam(value = "city", required = false) String city,
+            @RequestParam(value = "trackId", required = false) Long trackId,
+            @RequestParam(value = "districts", required = false) String districts
+    ) {
+        PreferenceProfileDto profile = resolveProfileForOrigin(trackId);
+        if (districts != null) {
+            List<String> previewDistricts = splitCsv(districts);
+            profile = PreferenceProfileDto.builder()
+                    .homeCity(city != null && !city.isBlank() ? city.trim() : (profile != null ? profile.getHomeCity() : null))
+                    .preferredDistricts(previewDistricts)
+                    .build();
+        }
+        GeoLocationService.CommuteOriginStoreSnapshot store;
+        try {
+            store = geoLocationService.loadCommuteOriginStore();
+        } catch (RuntimeException e) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("success", false, "message", "读取本地常驻点失败，请稍后重试"));
+        }
+        GeoLocationService.EffectiveCommuteOrigin effective = geoLocationService.resolveEffectiveCommuteOrigin(city, profile, store);
+        Map<String, Object> resp = buildCommuteOriginResponse(true, store, effective, null, null);
+        return ResponseEntity.ok(resp);
+    }
+
+    /**
+     * T-39：保存统一常驻出发点（支持输入地址解析保存，或地图点选/旧版迁移直接传坐标保存）
+     */
+    @PutMapping("/commute-origin")
+    public ResponseEntity<Map<String, Object>> saveCommuteOrigin(
+            @RequestBody(required = false) Map<String, Object> body
+    ) {
+        if (body == null) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请求参数不能为空"));
+        }
+        String city = body.get("city") instanceof String s ? s : null;
+        String address = body.get("address") instanceof String s ? s : null;
+        String label = body.get("label") instanceof String s ? s : null;
+        String query = body.get("query") instanceof String s ? s : null;
+        String precision = body.get("precision") instanceof String s ? s : null;
+        String source = body.get("source") instanceof String s ? s : null;
+        boolean onlyIfAbsent = Boolean.TRUE.equals(body.get("onlyIfAbsent"));
+        Long trackId = body.get("trackId") instanceof Number n && n.longValue() > 0 ? n.longValue() : null;
+        Double lng = toFiniteDouble(body.get("lng"));
+        Double lat = toFiniteDouble(body.get("lat"));
+
+        GeoLocationService.CommuteOriginSaveResult result;
+        if (lng != null && lat != null) {
+            if (!GeoLocationService.isValidChinaCoord(lng, lat)) {
+                return ResponseEntity.badRequest().body(Map.of("success", false, "message", "常驻点坐标无效或超出国内范围"));
+            }
+            result = geoLocationService.saveUserCommuteOrigin(
+                    city, lng, lat,
+                    label != null && !label.isBlank() ? label : address,
+                    query != null && !query.isBlank() ? query : address,
+                    precision,
+                    source != null && !source.isBlank() ? source : GeoLocationService.ORIGIN_SOURCE_MAP_PICK,
+                    onlyIfAbsent
+            );
+        } else if (!onlyIfAbsent && address != null && !address.isBlank()) {
+            result = geoLocationService.resolveAndSaveOriginAddress(address, city);
+        } else {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请输入常驻地址或提供有效坐标"));
+        }
+
+        PreferenceProfileDto profile = resolveProfileForOrigin(trackId);
+        String effectiveCityHint = result.saved() != null && result.saved().city() != null && !result.saved().city().isBlank()
+                ? result.saved().city() : city;
+        GeoLocationService.EffectiveCommuteOrigin effective = result.store() != null
+                ? geoLocationService.resolveEffectiveCommuteOrigin(effectiveCityHint, profile, result.store()) : null;
+        return ResponseEntity.ok(buildCommuteOriginResponse(
+                result.success(), result.store(), effective, result.saved(), result.message()));
+    }
+
+    /**
+     * T-39：清除指定城市的手动常驻出发点（清除后自动回退意向区/市中心静默降级）
+     */
+    @DeleteMapping("/commute-origin")
+    public ResponseEntity<Map<String, Object>> deleteCommuteOrigin(
+            @RequestParam(value = "city", required = false) String city,
+            @RequestParam(value = "trackId", required = false) Long trackId
+    ) {
+        GeoLocationService.CommuteOriginClearResult clearResult = geoLocationService.clearUserCommuteOrigin(city);
+        PreferenceProfileDto profile = resolveProfileForOrigin(trackId);
+        GeoLocationService.EffectiveCommuteOrigin effective = clearResult.store() != null
+                ? geoLocationService.resolveEffectiveCommuteOrigin(city, profile, clearResult.store()) : null;
+        return ResponseEntity.ok(buildCommuteOriginResponse(
+                clearResult.success(), clearResult.store(), effective, null, clearResult.message()));
+    }
+
+    private PreferenceProfileDto resolveProfileForOrigin(Long trackId) {
+        try {
+            if (trackId != null && trackId > 0 && jobTrackService != null) {
+                return jobTrackService.getProfileForTrack(trackId);
+            }
+            if (preferenceProfileService != null) {
+                return preferenceProfileService.getOrCreateActiveProfile();
+            }
+        } catch (Exception ignore) {}
+        return null;
+    }
+
+    private Map<String, Object> buildCommuteOriginResponse(
+            boolean success,
+            GeoLocationService.CommuteOriginStoreSnapshot store,
+            GeoLocationService.EffectiveCommuteOrigin effective,
+            GeoLocationService.SavedCommuteOrigin saved,
+            String message
+    ) {
+        GeoLocationService.CommuteOriginStoreSnapshot safeStore = store != null
+                ? store : GeoLocationService.CommuteOriginStoreSnapshot.empty();
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("success", success);
+        resp.put("defaultCity", safeStore.defaultCity());
+        resp.put("byCity", safeStore.byCity());
+        resp.put("effectiveOrigin", effective);
+        if (saved != null) {
+            resp.put("saved", saved);
+        }
+        resp.put("amapKeyConfigured", geoLocationService.isAmapKeyConfigured());
+        if (message != null && !message.isBlank()) {
+            resp.put("message", message);
+        }
+        return resp;
+    }
+
+    private static Double toFiniteDouble(Object raw) {
+        if (raw instanceof Number n) {
+            double v = n.doubleValue();
+            return Double.isFinite(v) ? v : null;
+        }
+        if (raw instanceof String s && !s.isBlank()) {
+            try {
+                double v = Double.parseDouble(s.trim());
+                return Double.isFinite(v) ? v : null;
+            } catch (NumberFormatException ignore) {
+                return null;
+            }
+        }
+        return null;
     }
 
     /**

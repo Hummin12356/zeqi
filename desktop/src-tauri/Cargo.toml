@@ -1,6 +1,6 @@
 [package]
 name = "zeqi-desktop"
-version = "1.1.7"
+version = "1.1.8"
 description = "择栖 ZeQi · AI 求职决策工作台轻量桌面壳"
 authors = ["ZeQi"]
 edition = "2021"

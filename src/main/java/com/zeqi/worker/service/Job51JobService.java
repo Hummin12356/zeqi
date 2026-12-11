@@ -290,10 +290,11 @@ public class Job51JobService implements JobPlatformService {
                 job51.setProgressCallback(job51Callback);
                 job51.setShouldStopCallback(this::shouldStop);
                 job51.prepare();
-                summary = playwrightManager.callOnPlaywright(() -> job51.execute(mode, requestedAutoDeliver));
+                summary = playwrightManager.callTrackingLoginExpiry(PLAYWRIGHT_PLATFORM,
+                    () -> job51.execute(mode, requestedAutoDeliver), Job51.RunSummary::hitLoginExpired);
             } else {
                 int scanned = 0, newJobs = 0, qualified = 0, delivered = 0, listRef = 0, detailClk = 0, changes = 0, failedKw = 0;
-                boolean hitRisk = false, hitLimit = false, stopped = false, anyRes = false;
+                boolean hitRisk = false, hitLoginExpired = false, hitLimit = false, stopped = false, anyRes = false;
                 String lastErr = null;
                 List<Long> allNewIds = new ArrayList<>();
 
@@ -336,7 +337,8 @@ public class Job51JobService implements JobPlatformService {
                     job51.setShouldStopCallback(this::shouldStop);
                     job51.prepare();
 
-                    Job51.RunSummary sub = playwrightManager.callOnPlaywright(() -> job51.execute(mode, requestedAutoDeliver));
+                    Job51.RunSummary sub = playwrightManager.callTrackingLoginExpiry(PLAYWRIGHT_PLATFORM,
+                            () -> job51.execute(mode, requestedAutoDeliver), Job51.RunSummary::hitLoginExpired);
                     executedTracks.add(track);
                     try { trackSvc.markTrackRunCompleted(track.getId()); } catch (Exception ignore) {}
                     if (sub != null) {
@@ -351,22 +353,25 @@ public class Job51JobService implements JobPlatformService {
                         failedKw += sub.failedKeywordCount();
                         if (sub.lastError() != null && !sub.lastError().isBlank()) lastErr = sub.lastError();
                         hitRisk |= sub.hitSecurityVerify();
+                        hitLoginExpired |= sub.hitLoginExpired();
                         hitLimit |= sub.hitDailyLimit();
                         stopped |= sub.stoppedByUser();
                         if (sub.newJobIds() != null && !sub.newJobIds().isEmpty()) {
                             allNewIds.addAll(sub.newJobIds());
                             trackNewJobs.put(track.getId(), new ArrayList<>(sub.newJobIds()));
                         }
-                        if (sub.hitSecurityVerify() || sub.stoppedByUser()) break;
+                        if (sub.hitSecurityVerify() || sub.hitLoginExpired() || sub.stoppedByUser()) break;
                     }
                     if (idx + 1 < executionTracks.size() && !shouldStop()) {
                         try { Thread.sleep(2500L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
                     }
                 }
-                summary = anyRes ? new Job51.RunSummary(scanned, newJobs, qualified, delivered, listRef, detailClk, changes, hitRisk, hitLimit, stopped, allNewIds, failedKw, lastErr, Map.copyOf(trackNewJobs)) : null;
+                summary = anyRes ? new Job51.RunSummary(scanned, newJobs, qualified, delivered, listRef, detailClk, changes, hitRisk, hitLimit, stopped, allNewIds, failedKw, lastErr, Map.copyOf(trackNewJobs), hitLoginExpired) : null;
             }
             if (summary != null && summary.hitSecurityVerify()) {
                 platformRiskCooldown.recordPause(SCORING_PLATFORM, Instant.now());
+            } else if (summary != null && !summary.hitLoginExpired()) {
+                playwrightManager.trySyncRotatedCookies(PLAYWRIGHT_PLATFORM, "scan completed");
             }
 
             if (summary != null && (summary.newJobCount() > 0 || summary.listRefreshedCount() > 0)) {
@@ -394,7 +399,11 @@ public class Job51JobService implements JobPlatformService {
                                 .map(com.zeqi.application.scoring.entity.JobTrackEntity::getName)
                                 .collect(java.util.stream.Collectors.joining(" / "));
                 String trackParen = trackScopeLabel.isEmpty() ? "" : "（岗位：" + trackScopeLabel + "）";
-                if (summary.hitSecurityVerify()) {
+                if (summary.hitLoginExpired() && !summary.hitSecurityVerify()) {
+                    runStatus = "LOGIN_EXPIRED";
+                    doneText = String.format("%s中止%s：51job 登录态已失效，请重新登录后重试（已扫 %d，新岗 %d，投递 %d）",
+                            modeLabel, trackParen, summary.scannedCount(), summary.newJobCount(), summary.deliveredCount());
+                } else if (summary.hitSecurityVerify()) {
                     runStatus = "RISK_PAUSED";
                     doneText = String.format("%s遇访问验证暂停%s：已扫 %d，新岗 %d，投递 %d",
                             modeLabel, trackParen, summary.scannedCount(), summary.newJobCount(), summary.deliveredCount());
@@ -451,6 +460,9 @@ public class Job51JobService implements JobPlatformService {
                         summary.deliveredCount(),
                         doneText
                 ));
+                if ("LOGIN_EXPIRED".equals(runStatus)) {
+                    cb.accept(JobProgressMessage.loginExpired(PLAYWRIGHT_PLATFORM, doneText));
+                }
             } else {
                 recordRunHistory(new BossJobService.RunHistoryItem(
                         mode.name(),
@@ -568,8 +580,8 @@ public class Job51JobService implements JobPlatformService {
             job51.setShouldStopCallback(this::shouldStop);
             job51.prepare();
 
-            Job51.SingleDeliverResult deliverRes = playwrightManager.callOnPlaywright(
-                    () -> job51.deliverSingleJob(entity));
+            Job51.SingleDeliverResult deliverRes = playwrightManager.callTrackingLoginExpiry(PLAYWRIGHT_PLATFORM,
+                    () -> job51.deliverSingleJob(entity), delivery -> delivery.block().loginExpired());
 
             boolean ok = deliverRes != null && deliverRes.success();
             if (ok && applicationTrackerServiceProvider != null) {
@@ -588,7 +600,8 @@ public class Job51JobService implements JobPlatformService {
             }
 
             result.put("success", ok);
-            result.put("loginExpired", deliverRes != null && deliverRes.block().loginExpired());
+            boolean loginExpired = deliverRes != null && deliverRes.block().loginExpired();
+            result.put("loginExpired", loginExpired);
             result.put("riskPaused", deliverRes != null && deliverRes.block().riskPaused());
             result.put("unconfirmed", deliverRes != null && "待核对".equals(deliverRes.deliveryStatus()));
             result.put("deliveryStatus", deliverRes != null ? deliverRes.deliveryStatus() : "投递失败");

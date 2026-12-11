@@ -1,5 +1,7 @@
 package com.zeqi.worker.wpin;
 
+import com.zeqi.application.notification.dto.NotificationModels;
+import com.zeqi.application.notification.service.NotificationRhythmService;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
 import com.zeqi.application.scoring.service.ApplicationTrackerService;
@@ -65,6 +67,9 @@ public class WpinMonitorScheduler {
 
     @Autowired(required = false)
     private ApplicationTrackerService applicationTrackerService;
+
+    @Autowired(required = false)
+    private NotificationRhythmService notificationRhythmService;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean stopRequested = new AtomicBoolean(false);
@@ -232,6 +237,13 @@ public class WpinMonitorScheduler {
                 if (result.isRiskPaused()) {
                     pausedByRisk = true;
                     riskVerifyUrl = result.getRiskVerifyUrl();
+                } else if (result.isLoginExpired()) {
+                    if ("SCHEDULED".equalsIgnoreCase(trigger) && notificationRhythmService != null) {
+                        notificationRhythmService.onPlatformAlertAsync(
+                                ScoringModels.PLATFORM_WPIN,
+                                NotificationModels.EVENT_LOGIN_EXPIRED,
+                                "外聘网定时监控检测到登录态已失效，请打开本机择栖重新登录外聘网。");
+                    }
                 } else if (commAutoSyncScheduler != null) {
                     commAutoSyncScheduler.notifyScanCompleted(ScoringModels.PLATFORM_WPIN);
                 }
@@ -257,6 +269,14 @@ public class WpinMonitorScheduler {
                     stopRequested.set(false);
                     if (pendingQueueCountService != null) pendingQueueCountService.invalidate(ScoringModels.PLATFORM_WPIN);
                     running.set(false);
+                    if (result != null && result.isLoginExpired() && !result.isRiskPaused()) {
+                        Consumer<JobProgressMessage> sink = defaultProgressBroadcaster;
+                        if (sink != null) {
+                            sink.accept(JobProgressMessage.loginExpired(
+                                    ScoringModels.PLATFORM_WPIN,
+                                    result.getSummaryMessage()));
+                        }
+                    }
                 }
             }
         });
@@ -409,7 +429,9 @@ public class WpinMonitorScheduler {
         String mode = "FULL_DELIVERY".equals(trigger) ? "FULL_DELIVERY"
                 : ("SCHEDULED".equals(trigger) ? "MONITOR_SCAN" : "MANUAL_SCAN");
         long duration = start != null ? Math.max(1L, Duration.between(start, finish).getSeconds()) : 1L;
-        String status = result == null ? "FAILED" : (result.isRiskPaused() ? "RISK_PAUSED" : "COMPLETED");
+        String status = result == null ? "FAILED"
+                : (result.isRiskPaused() ? "RISK_PAUSED"
+                : (result.isLoginExpired() ? "LOGIN_EXPIRED" : "COMPLETED"));
         BossJobService.RunHistoryItem item = new BossJobService.RunHistoryItem(
                 mode,
                 trigger != null ? trigger : "MANUAL",

@@ -22,8 +22,8 @@ body:
     id: version
     attributes:
       label: 版本号与系统环境
-      description: 可在左下角版本弹窗中点击「复制诊断信息」直接粘贴
-      placeholder: 例如：v1.1.5 / Windows 11 / 内置开源 Chromium
+      description: 可在「设置 → 关于与更新」点击「复制诊断信息」直接粘贴
+      placeholder: 例如：v1.1.8 / Windows 11 / 内置开源 Chromium（或本机 Chrome / Edge）
     validations:
       required: true
   - type: dropdown
@@ -38,6 +38,7 @@ body:
         - 简历中心 / AI 简历精修
         - 面试与 Offer 决策台
         - 消息推送 / 定时任务
+        - 采集浏览器内核切换 / 代理 / 环境体检与诊断包
         - 桌面壳 / 启动打包 / 自动热更新 / 数据库
         - 其他
     validations:
@@ -71,8 +72,8 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: 脱敏日志或截图（可选）
-      description: 可右键托盘「打开日志目录」截取报错附近的 launcher.log / zeqi.log，或直接粘贴脱敏截图
+      label: 脱敏诊断包、日志或截图（可选）
+      description: 推荐在「设置 → 关于与更新 → 环境与诊断体检」预览确认后导出强脱敏 .zip 诊断包上传（自动隐藏简历、公司/岗位、Cookie 与代理凭据），或粘贴脱敏截图 / launcher.log 报错片段
       render: text
   - type: checkboxes
     id: checklist

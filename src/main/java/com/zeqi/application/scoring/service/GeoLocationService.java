@@ -45,6 +45,7 @@ import java.util.regex.Pattern;
 public class GeoLocationService {
 
     public static final String CONFIG_KEY_AMAP_WEB_KEY = "AMAP_WEB_KEY";
+    public static final String CONFIG_KEY_COMMUTE_ORIGINS = "USER_COMMUTE_ORIGINS_JSON";
 
     public static final String PRECISION_EXACT = "EXACT";
     public static final String PRECISION_DISTRICT_ESTIMATE = "DISTRICT_ESTIMATE";
@@ -56,6 +57,17 @@ public class GeoLocationService {
     public static final String SOURCE_AMAP_ESTIMATED = "AMAP_ESTIMATED";
     public static final String SOURCE_DISTRICT_FALLBACK = "DISTRICT_FALLBACK";
     public static final String SOURCE_CITY_FALLBACK = "CITY_FALLBACK";
+
+    public static final String ORIGIN_SOURCE_USER_MANUAL = "USER_MANUAL";
+    public static final String ORIGIN_SOURCE_MAP_PICK = "MAP_PICK";
+    public static final String ORIGIN_SOURCE_PREFERRED_DISTRICT = "PREFERRED_DISTRICT";
+    public static final String ORIGIN_SOURCE_HOME_CITY = "HOME_CITY";
+
+    private static final double NEAREST_CITY_MAX_KM = 120.0;
+    private static final double CROSS_CITY_OVERRIDE_MIN_KM = 35.0;
+    private static final Set<String> WILDCARD_CITIES = Set.of(
+            "全国", "不限", "全部", "不限城市", "海外", "远程", "线上", "其他", "未知"
+    );
 
     private static final String AMAP_GEOCODE_URL = "https://restapi.amap.com/v3/geocode/geo";
 
@@ -130,6 +142,65 @@ public class GeoLocationService {
             String message
     ) {}
 
+    public record SavedCommuteOrigin(
+            String city,
+            double lng,
+            double lat,
+            String label,
+            String query,
+            String precision,
+            String source,
+            String updatedAt
+    ) {}
+
+    public record CommuteOriginStoreSnapshot(
+            String defaultCity,
+            Map<String, SavedCommuteOrigin> byCity
+    ) {
+        public static CommuteOriginStoreSnapshot empty() {
+            return new CommuteOriginStoreSnapshot("", Collections.emptyMap());
+        }
+    }
+
+    public record EffectiveCommuteOrigin(
+            String city,
+            double lng,
+            double lat,
+            String label,
+            String query,
+            String precision,
+            String source,
+            boolean estimated
+    ) {
+        public GeoPoint toGeoPoint() {
+            return new GeoPoint(lng, lat);
+        }
+
+        public ScoringModels.CommuteOriginSummaryDto toSummaryDto() {
+            return ScoringModels.CommuteOriginSummaryDto.builder()
+                    .city(city)
+                    .label(label)
+                    .query(query)
+                    .precision(precision)
+                    .source(source)
+                    .estimated(estimated)
+                    .build();
+        }
+    }
+
+    public record CommuteOriginSaveResult(
+            boolean success,
+            SavedCommuteOrigin saved,
+            CommuteOriginStoreSnapshot store,
+            String message
+    ) {}
+
+    public record CommuteOriginClearResult(
+            boolean success,
+            CommuteOriginStoreSnapshot store,
+            String message
+    ) {}
+
     private static final Map<String, GeoPoint> CITY_CENTERS = buildCityCenters();
     private static final Map<String, GeoPoint> DISTRICT_CENTERS = buildDistrictCenters();
 
@@ -137,6 +208,8 @@ public class GeoLocationService {
     private final ConfigService configService;
     private final BossService bossService;
     private final HttpClient httpClient;
+    private final Object originWriteLock = new Object();
+    private volatile CommuteOriginStoreSnapshot inMemoryOriginStore = CommuteOriginStoreSnapshot.empty();
 
     @Autowired
     public GeoLocationService(
@@ -464,7 +537,8 @@ public class GeoLocationService {
 
     public OriginResolveResult geocodeOriginAddress(String address, String cityHint) {
         String cleanAddr = safe(address);
-        String city = normalizeCityName(cityHint);
+        String explicitAddrCity = findKnownCityInText(cleanAddr);
+        String city = !explicitAddrCity.isEmpty() ? explicitAddrCity : extractDomesticCity(cityHint);
         if (cleanAddr.isEmpty()) {
             return new OriginResolveResult(false, null, null, null, PRECISION_NONE, null, "请输入常驻地或商圈名称");
         }
@@ -484,8 +558,13 @@ public class GeoLocationService {
             }
         }
 
-        // 3. 0-Key 兜底：尝试从内置行政区/城市中心点匹配
-        GeoPoint districtMatch = lookupDistrictCenter(city, cleanAddr);
+        // 3. 0-Key 兜底：优先在目标城市内匹配内置行政区，若未命中则仅允许唯一区名跨城匹配（避免「高新区」等重名区跨城误落）
+        GeoPoint districtMatch = !city.isEmpty()
+                ? lookupDistrictCenterInCity(city, cleanAddr)
+                : null;
+        if (districtMatch == null && explicitAddrCity.isEmpty()) {
+            districtMatch = lookupUniqueDistrictCenter(cleanAddr);
+        }
         if (districtMatch != null) {
             return new OriginResolveResult(
                     true, districtMatch.lng(), districtMatch.lat(),
@@ -506,6 +585,499 @@ public class GeoLocationService {
                 ? "未匹配到内置区域名。你可直接点击「图上选点」在地图上点选精准位置，或在「环境配置」填写免费高德 Web 服务 Key 解析任意地址"
                 : "高德暂未解析到该地址，请补充城市/区名，或直接在地图上点击「图上选点」";
         return new OriginResolveResult(false, null, null, null, PRECISION_NONE, null, tip);
+    }
+
+    // ==================== T-39：统一常驻点 SQLite 持久化与四级静默降级 ====================
+
+    /**
+     * 读取持久化在 SQLite config 表（USER_COMMUTE_ORIGINS_JSON）的按城市常驻点映射。
+     */
+    public CommuteOriginStoreSnapshot loadCommuteOriginStore() {
+        if (configService == null) {
+            return inMemoryOriginStore;
+        }
+        return parseCommuteOriginStoreJson(configService.getConfigValue(CONFIG_KEY_COMMUTE_ORIGINS));
+    }
+
+    /**
+     * 保存用户手动输入或地图点选的常驻点（按标准化城市键独立存储，单城零负担、多城不串城；确认落库后才返回成功）。
+     */
+    public CommuteOriginSaveResult saveUserCommuteOrigin(
+            String cityHint,
+            double lng,
+            double lat,
+            String label,
+            String query,
+            String precision,
+            String source
+    ) {
+        return saveUserCommuteOrigin(cityHint, lng, lat, label, query, precision, source, false);
+    }
+
+    public CommuteOriginSaveResult saveUserCommuteOrigin(
+            String cityHint,
+            double lng,
+            double lat,
+            String label,
+            String query,
+            String precision,
+            String source,
+            boolean onlyIfAbsent
+    ) {
+        if (!isValidChinaCoord(lng, lat)) {
+            return new CommuteOriginSaveResult(false, null, null, "常驻点坐标无效或超出国内范围");
+        }
+        String cleanLabel = safe(label);
+        String cleanQuery = safe(query);
+        if (cleanLabel.isEmpty()) {
+            cleanLabel = !cleanQuery.isEmpty() ? cleanQuery : "地图自选位置";
+        }
+        if (cleanQuery.isEmpty()) {
+            cleanQuery = cleanLabel;
+        }
+        String normPrecision = normalizeOriginPrecision(precision);
+        String normSource = ORIGIN_SOURCE_MAP_PICK.equalsIgnoreCase(safe(source))
+                ? ORIGIN_SOURCE_MAP_PICK : ORIGIN_SOURCE_USER_MANUAL;
+        String cityKey = resolveCityKeyForOrigin(cityHint, cleanLabel, cleanQuery, lng, lat);
+
+        SavedCommuteOrigin saved = new SavedCommuteOrigin(
+                cityKey,
+                lng,
+                lat,
+                cleanLabel,
+                cleanQuery,
+                normPrecision,
+                normSource,
+                LocalDateTime.now().toString()
+        );
+
+        synchronized (originWriteLock) {
+            CommuteOriginStoreSnapshot current;
+            try {
+                current = loadCommuteOriginStore();
+            } catch (RuntimeException e) {
+                log.warn("读取常驻点配置失败: {}", e.getClass().getSimpleName());
+                return new CommuteOriginSaveResult(false, null, null, "读取本地常驻点失败，请稍后重试");
+            }
+            SavedCommuteOrigin existing = current.byCity().get(cityKey);
+            if (onlyIfAbsent && existing != null) {
+                return new CommuteOriginSaveResult(true, existing, current, "已保留该城市的常驻点");
+            }
+            Map<String, SavedCommuteOrigin> nextMap = new LinkedHashMap<>(current.byCity());
+            nextMap.put(cityKey, saved);
+            String nextDefaultCity = (!onlyIfAbsent || current.byCity().isEmpty()) && !cityKey.isEmpty()
+                    ? cityKey : current.defaultCity();
+            if (nextDefaultCity.isEmpty() && !nextMap.isEmpty()) {
+                nextDefaultCity = nextMap.keySet().iterator().next();
+            }
+            CommuteOriginStoreSnapshot nextStore = new CommuteOriginStoreSnapshot(
+                    nextDefaultCity,
+                    Collections.unmodifiableMap(nextMap)
+            );
+            if (!persistCommuteOriginStoreLocked(nextStore)) {
+                return new CommuteOriginSaveResult(false, null, current, "写入本地数据库失败，请稍后重试");
+            }
+            return new CommuteOriginSaveResult(true, saved, nextStore, "已保存常驻出发点");
+        }
+    }
+
+    /**
+     * 地址解析与清除按写操作串行执行，期间其他窗口仍可读取数据库中已保存的点。
+     */
+    public CommuteOriginSaveResult resolveAndSaveOriginAddress(String address, String cityHint) {
+        String cleanAddr = safe(address);
+        if (cleanAddr.isEmpty()) {
+            return new CommuteOriginSaveResult(false, null, null, "请输入常驻地、小区或地铁站名称");
+        }
+        synchronized (originWriteLock) {
+            OriginResolveResult resolved = geocodeOriginAddress(cleanAddr, cityHint);
+            if (!resolved.success() || !isValidChinaCoord(resolved.longitude(), resolved.latitude())) {
+                return new CommuteOriginSaveResult(false, null, null, resolved.message());
+            }
+            String label = nonBlank(resolved.label()) != null ? resolved.label() : cleanAddr;
+            CommuteOriginSaveResult savedResult = saveUserCommuteOrigin(
+                    cityHint,
+                    resolved.longitude(),
+                    resolved.latitude(),
+                    label,
+                    cleanAddr,
+                    resolved.precision(),
+                    ORIGIN_SOURCE_USER_MANUAL
+            );
+            if (!savedResult.success()) {
+                return savedResult;
+            }
+            return new CommuteOriginSaveResult(true, savedResult.saved(), savedResult.store(), resolved.message());
+        }
+    }
+
+    /**
+     * 清除指定城市的用户手动常驻点（仅操作常驻点配置表，绝不删改共享 geo_cache 岗位地址缓存；确认落库后返回成功）。
+     */
+    public CommuteOriginClearResult clearUserCommuteOrigin(String cityHint) {
+        String targetCity = extractDomesticCity(cityHint);
+        if (!safe(cityHint).isEmpty() && targetCity.isEmpty()) {
+            return new CommuteOriginClearResult(false, null, "无法识别要清除常驻点的城市");
+        }
+        synchronized (originWriteLock) {
+            CommuteOriginStoreSnapshot current;
+            try {
+                current = loadCommuteOriginStore();
+            } catch (RuntimeException e) {
+                log.warn("读取常驻点配置失败: {}", e.getClass().getSimpleName());
+                return new CommuteOriginClearResult(false, null, "读取本地常驻点失败，请稍后重试");
+            }
+            Map<String, SavedCommuteOrigin> nextMap = new LinkedHashMap<>(current.byCity());
+            if (cityHint != null) {
+                nextMap.remove(targetCity);
+            } else {
+                if (!current.defaultCity().isEmpty() && nextMap.containsKey(current.defaultCity())) {
+                    nextMap.remove(current.defaultCity());
+                } else if (nextMap.containsKey("")) {
+                    nextMap.remove("");
+                } else if (nextMap.size() == 1) {
+                    String soleKey = nextMap.keySet().iterator().next();
+                    nextMap.remove(soleKey);
+                }
+            }
+            String nextDefaultCity = current.defaultCity();
+            if (nextDefaultCity.isEmpty() || !nextMap.containsKey(nextDefaultCity)) {
+                nextDefaultCity = nextMap.isEmpty() ? "" : nextMap.keySet().iterator().next();
+            }
+            CommuteOriginStoreSnapshot nextStore = new CommuteOriginStoreSnapshot(
+                    nextDefaultCity,
+                    Collections.unmodifiableMap(nextMap)
+            );
+            if (!persistCommuteOriginStoreLocked(nextStore)) {
+                return new CommuteOriginClearResult(false, current, "清除常驻出发点失败，请稍后重试");
+            }
+            return new CommuteOriginClearResult(true, nextStore, "已清除手动设置的常驻出发点");
+        }
+    }
+
+    /**
+     * 解析当前查询条件下实际生效的通勤起点（严格按四级降级链，绝不跨城串用）：
+     * 1. 用户为目标城市保存的手动/地图点选起点（USER_MANUAL / MAP_PICK）
+     * 2. （预留）已核实稳定的平台精细常驻点
+     * 3. 当前求职意向中的意向区/商圈中心（PREFERRED_DISTRICT / DISTRICT_ESTIMATE）
+     * 4. 目标城市市中心兜底（HOME_CITY / CITY_ESTIMATE）
+     */
+    public EffectiveCommuteOrigin resolveEffectiveCommuteOrigin(
+            String locationFilter,
+            ScoringModels.PreferenceProfileDto profile
+    ) {
+        CommuteOriginStoreSnapshot store;
+        try {
+            store = loadCommuteOriginStore();
+        } catch (RuntimeException e) {
+            log.debug("读取距离排序起点失败: {}", e.getClass().getSimpleName());
+            return null;
+        }
+        return resolveEffectiveCommuteOrigin(locationFilter, profile, store);
+    }
+
+    public EffectiveCommuteOrigin resolveEffectiveCommuteOrigin(
+            String locationFilter,
+            ScoringModels.PreferenceProfileDto profile,
+            CommuteOriginStoreSnapshot store
+    ) {
+        if (locationFilter != null && !locationFilter.isBlank()
+                && OverseasLocationCatalog.isOverseasLocation(locationFilter, null)) {
+            return null;
+        }
+        String filterCity = extractDomesticCity(locationFilter);
+        String profileCity = profile != null ? extractDomesticCity(profile.getHomeCity()) : "";
+        String defaultStoreCity = extractDomesticCity(store.defaultCity());
+        String targetCity = !filterCity.isEmpty() ? filterCity
+                : (!profileCity.isEmpty() ? profileCity : defaultStoreCity);
+
+        // Level 1：用户手动保存或图上点选的常驻点（明确有目标城市时仅命中该城键；空城市键仅用于未限定城市视图）
+        SavedCommuteOrigin saved = null;
+        if (!targetCity.isEmpty()) {
+            saved = store.byCity().get(targetCity);
+        } else if (!store.byCity().isEmpty()) {
+            if (!store.defaultCity().isEmpty()) {
+                saved = store.byCity().get(store.defaultCity());
+            }
+            if (saved == null && store.byCity().containsKey("")) {
+                saved = store.byCity().get("");
+            }
+            if (saved == null && store.byCity().size() == 1) {
+                saved = store.byCity().values().iterator().next();
+            }
+        }
+        if (saved != null && isValidChinaCoord(saved.lng(), saved.lat())) {
+            boolean estimated = !PRECISION_EXACT.equals(saved.precision());
+            return new EffectiveCommuteOrigin(
+                    saved.city(),
+                    saved.lng(),
+                    saved.lat(),
+                    saved.label(),
+                    saved.query(),
+                    saved.precision(),
+                    saved.source(),
+                    estimated
+            );
+        }
+
+        // Level 3：静默降级至求职意向中的意向商圈 / 行政区（仅当目标城市与意向城市一致或意向城市未填时生效）
+        if (!targetCity.isEmpty() && profile != null && profile.getPreferredDistricts() != null
+                && !profile.getPreferredDistricts().isEmpty()
+                && (profileCity.isEmpty() || targetCity.equals(profileCity))) {
+            for (String rawDistrict : profile.getPreferredDistricts()) {
+                String district = safe(rawDistrict);
+                if (district.isEmpty()) continue;
+                GeoPoint dp = lookupDistrictCenterInCity(targetCity, district);
+                if (dp != null) {
+                    return new EffectiveCommuteOrigin(
+                            targetCity,
+                            dp.lng(),
+                            dp.lat(),
+                            district,
+                            district,
+                            PRECISION_DISTRICT_ESTIMATE,
+                            ORIGIN_SOURCE_PREFERRED_DISTRICT,
+                            true
+                    );
+                }
+            }
+        }
+
+        // Level 4：静默降级至目标城市中心点（0-Key 粗排）
+        if (!targetCity.isEmpty()) {
+            GeoPoint cp = lookupCityCenter(targetCity);
+            if (cp != null) {
+                return new EffectiveCommuteOrigin(
+                        targetCity,
+                        cp.lng(),
+                        cp.lat(),
+                        targetCity + "市中心",
+                        targetCity,
+                        PRECISION_CITY_ESTIMATE,
+                        ORIGIN_SOURCE_HOME_CITY,
+                        true
+                );
+            }
+        }
+        return null;
+    }
+
+    private boolean persistCommuteOriginStoreLocked(CommuteOriginStoreSnapshot snapshot) {
+        if (configService == null) {
+            this.inMemoryOriginStore = snapshot;
+            return true;
+        }
+        JSONObject root = new JSONObject();
+        root.put("defaultCity", safe(snapshot.defaultCity()));
+        JSONObject byCityObj = new JSONObject();
+        for (Map.Entry<String, SavedCommuteOrigin> entry : snapshot.byCity().entrySet()) {
+            SavedCommuteOrigin o = entry.getValue();
+            if (o == null || !isValidChinaCoord(o.lng(), o.lat())) continue;
+            JSONObject item = new JSONObject();
+            item.put("city", safe(o.city()));
+            item.put("lng", o.lng());
+            item.put("lat", o.lat());
+            item.put("label", safe(o.label()));
+            item.put("query", safe(o.query()));
+            item.put("precision", normalizeOriginPrecision(o.precision()));
+            item.put("source", ORIGIN_SOURCE_MAP_PICK.equalsIgnoreCase(safe(o.source()))
+                    ? ORIGIN_SOURCE_MAP_PICK : ORIGIN_SOURCE_USER_MANUAL);
+            if (!safe(o.updatedAt()).isEmpty()) {
+                item.put("updatedAt", o.updatedAt());
+            }
+            byCityObj.put(entry.getKey(), item);
+        }
+        root.put("byCity", byCityObj);
+        boolean ok;
+        try {
+            ok = configService.updateConfig(CONFIG_KEY_COMMUTE_ORIGINS, root.toString());
+        } catch (Exception e) {
+            log.warn("写入常驻点配置异常: {}", e.getMessage());
+            return false;
+        }
+        return ok;
+    }
+
+    static CommuteOriginStoreSnapshot parseCommuteOriginStoreJson(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return CommuteOriginStoreSnapshot.empty();
+        }
+        JSONObject root = new JSONObject(raw.trim());
+        JSONObject byCityObj = root.getJSONObject("byCity");
+        Map<String, SavedCommuteOrigin> byCity = new LinkedHashMap<>();
+        for (String rawKey : byCityObj.keySet()) {
+            JSONObject item = byCityObj.getJSONObject(rawKey);
+            double lng = item.optDouble("lng", Double.NaN);
+            double lat = item.optDouble("lat", Double.NaN);
+            if (!isValidChinaCoord(lng, lat)) {
+                throw new IllegalArgumentException("已保存的常驻点坐标无效");
+            }
+            String cityKey = normalizeCityName(nonBlank(item.optString("city", null)) != null
+                    ? item.optString("city", "") : rawKey);
+            String label = safe(item.optString("label", ""));
+            String query = safe(item.optString("query", ""));
+            if (label.isEmpty()) label = !query.isEmpty() ? query : "已保存常驻点";
+            if (query.isEmpty()) query = label;
+            String precision = normalizeOriginPrecision(item.optString("precision", PRECISION_EXACT));
+            String source = ORIGIN_SOURCE_MAP_PICK.equalsIgnoreCase(item.optString("source", ""))
+                    ? ORIGIN_SOURCE_MAP_PICK : ORIGIN_SOURCE_USER_MANUAL;
+            String updatedAt = safe(item.optString("updatedAt", ""));
+            byCity.put(cityKey, new SavedCommuteOrigin(cityKey, lng, lat, label, query, precision, source, updatedAt));
+        }
+        String defaultCity = normalizeCityName(root.optString("defaultCity", ""));
+        if (defaultCity.isEmpty() || !byCity.containsKey(defaultCity)) {
+            defaultCity = byCity.isEmpty() ? "" : byCity.keySet().iterator().next();
+        }
+        return new CommuteOriginStoreSnapshot(defaultCity, Collections.unmodifiableMap(byCity));
+    }
+
+    private static String normalizeOriginPrecision(String precision) {
+        String p = safe(precision).toUpperCase(Locale.ROOT);
+        if (PRECISION_DISTRICT_ESTIMATE.equals(p)) return PRECISION_DISTRICT_ESTIMATE;
+        if (PRECISION_CITY_ESTIMATE.equals(p)) return PRECISION_CITY_ESTIMATE;
+        return PRECISION_EXACT;
+    }
+
+    static String resolveCityKeyForOrigin(String cityHint, String label, String query, double lng, double lat) {
+        String hintCity = extractDomesticCity(cityHint);
+        String textCity = findKnownCityInText(label);
+        if (textCity.isEmpty()) {
+            textCity = findKnownCityInText(query);
+        }
+        if (!textCity.isEmpty()) {
+            if (hintCity.isEmpty() || textCity.equals(hintCity)) {
+                return textCity;
+            }
+            GeoPoint hintCenter = CITY_CENTERS.get(hintCity);
+            GeoPoint textCenter = CITY_CENTERS.get(textCity);
+            if (hintCenter == null || (textCenter != null
+                    && straightLineKm(lng, lat, textCenter.lng(), textCenter.lat())
+                    < straightLineKm(lng, lat, hintCenter.lng(), hintCenter.lat()))) {
+                return textCity;
+            }
+        }
+        if (!hintCity.isEmpty()) {
+            GeoPoint hintCenter = CITY_CENTERS.get(hintCity);
+            if (hintCenter == null) {
+                return hintCity;
+            }
+            double distHint = straightLineKm(lng, lat, hintCenter.lng(), hintCenter.lat());
+            String nearest = findNearestKnownCity(lng, lat, NEAREST_CITY_MAX_KM);
+            if (!nearest.isEmpty() && !nearest.equals(hintCity)) {
+                GeoPoint nearestCenter = CITY_CENTERS.get(nearest);
+                double distNearest = nearestCenter != null
+                        ? straightLineKm(lng, lat, nearestCenter.lng(), nearestCenter.lat()) : Double.MAX_VALUE;
+                // 明显更贴近另一已知城市中心（如深圳背景下点到东莞市中心），直接归属该城防覆盖原城
+                if (distHint > NEAREST_CITY_MAX_KM
+                        || (distHint > CROSS_CITY_OVERRIDE_MIN_KM && distNearest < distHint * 0.5)) {
+                    return nearest;
+                }
+            }
+            if (distHint > NEAREST_CITY_MAX_KM) {
+                // 坐标远离提示城市且未落入其他内置城市，不冒充提示城市避免污染已有城市常驻点
+                return "";
+            }
+            return hintCity;
+        }
+        return findNearestKnownCity(lng, lat, NEAREST_CITY_MAX_KM);
+    }
+
+    static String extractDomesticCity(String raw) {
+        String s = safe(raw);
+        if (s.isEmpty() || OverseasLocationCatalog.isOverseasLocation(s, null)) {
+            return "";
+        }
+        String[] tokens = CITY_SPLIT_PATTERN.split(s);
+        Set<String> matchedKnownCities = new LinkedHashSet<>();
+        for (String tok : tokens) {
+            String norm = normalizeCityName(tok);
+            if (!norm.isEmpty() && CITY_CENTERS.containsKey(norm)) {
+                matchedKnownCities.add(norm);
+            }
+        }
+        if (matchedKnownCities.size() > 1) {
+            // 多城市筛选字符串（如「南宁,深圳」）不强行绑定某一城
+            return "";
+        }
+        if (matchedKnownCities.size() == 1) {
+            return matchedKnownCities.iterator().next();
+        }
+        String first = tokens.length > 0 ? normalizeCityName(tokens[0]) : "";
+        if (first.isEmpty() || WILDCARD_CITIES.contains(first)) {
+            return "";
+        }
+        if (first.endsWith("区") || first.endsWith("县") || first.endsWith("镇") || first.endsWith("街道")) {
+            return "";
+        }
+        return first;
+    }
+
+    private static String findKnownCityInText(String text) {
+        String s = safe(text);
+        if (s.isEmpty()) return "";
+        for (String cityName : CITY_CENTERS.keySet()) {
+            if (s.contains(cityName)) {
+                return cityName;
+            }
+        }
+        return "";
+    }
+
+    private static String findNearestKnownCity(double lng, double lat, double maxKm) {
+        String bestCity = "";
+        double bestDist = maxKm;
+        for (Map.Entry<String, GeoPoint> entry : CITY_CENTERS.entrySet()) {
+            GeoPoint center = entry.getValue();
+            double d = straightLineKm(lng, lat, center.lng(), center.lat());
+            if (d <= bestDist) {
+                bestDist = d;
+                bestCity = entry.getKey();
+            }
+        }
+        return bestCity;
+    }
+
+    public static GeoPoint lookupDistrictCenterInCity(String city, String districtOrQuery) {
+        String c = normalizeCityName(city);
+        String q = safe(districtOrQuery);
+        if (c.isEmpty() || q.isEmpty()) return null;
+        GeoPoint exact = DISTRICT_CENTERS.get(c + ":" + q);
+        if (exact != null) return exact;
+        for (Map.Entry<String, GeoPoint> e : DISTRICT_CENTERS.entrySet()) {
+            if (e.getKey().startsWith(c + ":")) {
+                String distName = e.getKey().substring(c.length() + 1);
+                if (q.contains(distName) || distName.contains(q)) {
+                    return e.getValue();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static GeoPoint lookupUniqueDistrictCenter(String districtOrQuery) {
+        String q = safe(districtOrQuery);
+        if (q.length() < 2) return null;
+        GeoPoint matched = null;
+        int matchCount = 0;
+        for (Map.Entry<String, GeoPoint> e : DISTRICT_CENTERS.entrySet()) {
+            String distName = e.getKey().substring(e.getKey().indexOf(':') + 1);
+            if (distName.equals(q) || (q.length() >= 3 && (q.contains(distName) || distName.contains(q)))) {
+                matched = e.getValue();
+                matchCount++;
+                if (matchCount > 1) return null;
+            }
+        }
+        return matchCount == 1 ? matched : null;
+    }
+
+    public static double straightLineKm(double lng1, double lat1, double lng2, double lat2) {
+        double lat1Rad = Math.toRadians(lat1);
+        double lat2Rad = Math.toRadians(lat2);
+        double halfLatDiff = Math.sin((lat2Rad - lat1Rad) / 2);
+        double halfLngDiff = Math.sin(Math.toRadians(lng2 - lng1) / 2);
+        double a = halfLatDiff * halfLatDiff
+                + Math.cos(lat1Rad) * Math.cos(lat2Rad) * halfLngDiff * halfLngDiff;
+        return 2 * 6371.0088 * Math.asin(Math.min(1.0, Math.sqrt(a)));
     }
 
     /**

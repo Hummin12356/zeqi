@@ -68,8 +68,26 @@ public class ZhiLian {
             boolean hitDailyLimit,
             boolean stoppedByUser,
             List<Long> newJobIds,
-            Map<Long, List<Long>> newJobIdsByTrack
+            Map<Long, List<Long>> newJobIdsByTrack,
+            boolean hitLoginExpired
     ) {
+        public RunSummary(
+                int scannedCount,
+                int newJobCount,
+                int qualifiedNewJobCount,
+                int deliveredCount,
+                int listRefreshedCount,
+                int detailClickedCount,
+                int changeDetectedCount,
+                boolean hitSecurityVerify,
+                boolean hitDailyLimit,
+                boolean stoppedByUser,
+                List<Long> newJobIds,
+                Map<Long, List<Long>> newJobIdsByTrack
+        ) {
+            this(scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, listRefreshedCount, detailClickedCount, changeDetectedCount, hitSecurityVerify, hitDailyLimit, stoppedByUser, newJobIds, newJobIdsByTrack, false);
+        }
+
         public RunSummary(
                 int scannedCount,
                 int newJobCount,
@@ -83,9 +101,9 @@ public class ZhiLian {
                 boolean stoppedByUser,
                 List<Long> newJobIds
         ) {
-            this(scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, listRefreshedCount, detailClickedCount, changeDetectedCount, hitSecurityVerify, hitDailyLimit, stoppedByUser, newJobIds, Map.of());
+            this(scannedCount, newJobCount, qualifiedNewJobCount, deliveredCount, listRefreshedCount, detailClickedCount, changeDetectedCount, hitSecurityVerify, hitDailyLimit, stoppedByUser, newJobIds, Map.of(), false);
         }
-}
+    }
 
     public enum ApplyState {
         CONFIRMED_SUCCESS,
@@ -107,16 +125,22 @@ public class ZhiLian {
             boolean success,
             String deliveryStatus,
             String message,
-            DeliveryBlock block
+            DeliveryBlock block,
+            boolean alreadyApplied
     ) {
         public SingleDeliverResult(boolean success, String deliveryStatus, String message) {
             this(success, deliveryStatus, message, DeliveryBlock.NONE);
+        }
+
+        public SingleDeliverResult(boolean success, String deliveryStatus, String message, DeliveryBlock block) {
+            this(success, deliveryStatus, message, block, false);
         }
     }
 
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final String HOME_URL = "https://www.zhaopin.com/sou/";
     private static final String JOBS_SPLIT_URL = "https://www.zhaopin.com/jobs/";
+    private static final String RESUME_SENT_RECEIPT = "已向对方发送简历和打招呼语";
     private static final String MODERN_CARD_SELECTOR = ".job-list-panel > .job-card";
     private static final String MODERN_CARD_TITLE = ".job-card__title-clamp, .job-card__title-main";
     private static final String MODERN_CARD_COMPANY = "a.job-card__company-name, .job-card__company-name";
@@ -157,6 +181,7 @@ public class ZhiLian {
 
     private boolean isLimit = false;
     private boolean hitSecurityVerify = false;
+    private boolean hitLoginExpired = false;
     private boolean stoppedByUser = false;
     private int scannedCount = 0;
     private int newJobCount = 0;
@@ -191,6 +216,7 @@ public class ZhiLian {
         log.info("智联招聘准备工作开始...");
         isLimit = false;
         hitSecurityVerify = false;
+        hitLoginExpired = false;
         stoppedByUser = false;
         scannedCount = 0;
         newJobCount = 0;
@@ -275,8 +301,12 @@ public class ZhiLian {
                         sendProgress("任务已手动停止", null, null);
                         break;
                     }
+                    if (hitLoginExpired) {
+                        sendProgress("检测到智联登录态已失效，已暂停任务，请重新登录后重试", null, null);
+                        break;
+                    }
                     if (hitSecurityVerify) {
-                        sendProgress("检测到智联安全验证或登录态失效，已暂停任务保护账号", null, null);
+                        sendProgress("检测到智联安全验证，已暂停任务保护账号", null, null);
                         break;
                     }
                     if (effectiveAutoDeliver && isLimit) {
@@ -304,7 +334,7 @@ public class ZhiLian {
             }
 
             // 通道 2（辅助）：关键词搜索
-            if (hasKeywordWork && !stoppedByUser && !hitSecurityVerify && !(effectiveAutoDeliver && isLimit)) {
+            if (hasKeywordWork && !stoppedByUser && !isBlocked() && !(effectiveAutoDeliver && isLimit)) {
                 int kwIdx = 0;
                 for (String keyword : keywords) {
                     kwIdx++;
@@ -313,8 +343,12 @@ public class ZhiLian {
                         sendProgress("任务已手动停止", null, null);
                         break;
                     }
+                    if (hitLoginExpired) {
+                        sendProgress("检测到智联登录态已失效，已暂停任务，请重新登录后重试", null, null);
+                        break;
+                    }
                     if (hitSecurityVerify) {
-                        sendProgress("检测到智联安全验证或登录态失效，已暂停任务保护账号", null, null);
+                        sendProgress("检测到智联安全验证，已暂停任务保护账号", null, null);
                         break;
                     }
                     if (effectiveAutoDeliver && isLimit) {
@@ -398,12 +432,12 @@ public class ZhiLian {
         if (shouldStop()) {
             return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已取消本次投递");
         }
+        if ("已投递".equals(entity.getDeliveryStatus())) {
+            return new SingleDeliverResult(true, "已投递", "该岗位已标记为已投递", DeliveryBlock.NONE, true);
+        }
         String url = entity.getJobLink();
         if (url == null || url.isBlank()) {
             return new SingleDeliverResult(false, safeDeliveryStatus(entity), "该岗位缺少智联详情链接，请先刷新采集或前往官网投递");
-        }
-        if ("已投递".equals(entity.getDeliveryStatus())) {
-            return new SingleDeliverResult(true, "已投递", "该岗位已标记为已投递");
         }
 
         try {
@@ -434,7 +468,8 @@ public class ZhiLian {
             // 1. 点击前仅检查目标申请按钮自身状态（绝不扫整页无关「收藏成功」等 toast），且仅同步已有状态不写入今天 delivered_at
             if (isAlreadyAppliedButtonVisible(page::locator)) {
                 zhilianService.syncAlreadyDeliveredById(entity.getId());
-                return new SingleDeliverResult(true, "已投递", "智联页面申请按钮显示「已申请/已投递」，已同步为已投递");
+                return new SingleDeliverResult(true, "已投递",
+                        "智联页面申请按钮显示「已申请/已投递」，已同步为已投递", DeliveryBlock.NONE, true);
             }
 
             // 2. 查找申请按钮
@@ -454,6 +489,7 @@ public class ZhiLian {
             AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
             Consumer<Page> popupHandler = createApplyPopupHandler(popupSawSuccess, popupFailure);
             page.context().onPage(popupHandler);
+            boolean receiptAbsentBeforeClick;
             try {
                 applyBtn.scrollIntoViewIfNeeded();
                 // 滚动定位后、点击前再次检查停止标志，彻底堵住滚动期间停止仍触发点击的竞态窗口
@@ -464,6 +500,7 @@ public class ZhiLian {
                 if (block != DeliveryBlock.NONE) {
                     return new SingleDeliverResult(false, "未投递", "智联要求登录或安全验证，本次未投递", block);
                 }
+                receiptAbsentBeforeClick = resumeSentReceiptMatches(page, false);
                 zhilianService.recordDeliverAttempt();
                 if (shouldStop()) {
                     return new SingleDeliverResult(false, safeDeliveryStatus(entity), "已收到停止请求，已在点击前取消投递");
@@ -475,7 +512,8 @@ public class ZhiLian {
             }
 
             // 3. 单岗与批量共用精确三态回执核验
-            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailure.get());
+            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle,
+                    popupSawSuccess.get(), popupFailure.get(), receiptAbsentBeforeClick);
             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
                 zhilianService.markDeliveredById(entity.getId());
                 return new SingleDeliverResult(true, "已投递",
@@ -492,6 +530,16 @@ public class ZhiLian {
         }
     }
 
+    private static boolean resumeSentReceiptMatches(Page page, boolean expectedVisible) {
+        try {
+            boolean visible = page.getByText(RESUME_SENT_RECEIPT, new Page.GetByTextOptions().setExact(true))
+                    .filter(new Locator.FilterOptions().setVisible(true)).count() > 0;
+            return visible == expectedVisible;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
     private Consumer<Page> createApplyPopupHandler(AtomicBoolean popupSawSuccess, AtomicReference<ApplyOutcome> popupFailure) {
         return (Page newPage) -> {
             try {
@@ -505,8 +553,9 @@ public class ZhiLian {
                             if (bodyTxt != null) popText = bodyTxt;
                         } catch (Exception ignored) {}
                         if (block != DeliveryBlock.NONE) {
-                            hitSecurityVerify = true;
-                            popupFailure.set(new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "智联弹出页要求登录或安全验证", block));
+                            recordBlock(block);
+                            popupFailure.set(new ApplyOutcome(ApplyState.EXPLICIT_FAILURE,
+                                    block.loginExpired() ? "智联弹出页要求重新登录" : "智联弹出页要求安全验证", block));
                         } else if (popText.contains("达到上限")) {
                             isLimit = true;
                             popupFailure.set(new ApplyOutcome(ApplyState.EXPLICIT_FAILURE,
@@ -533,33 +582,27 @@ public class ZhiLian {
     ApplyOutcome evaluateApplyOutcome(
             Page targetPage,
             Locator clickedBtn,
-            boolean popupSawSuccess,
-            ApplyOutcome popupFailure
-    ) {
-        return evaluateApplyOutcome(targetPage, clickedBtn, null, popupSawSuccess, popupFailure);
-    }
-
-    ApplyOutcome evaluateApplyOutcome(
-            Page targetPage,
-            Locator clickedBtn,
             ElementHandle clickedHandle,
             boolean popupSawSuccess,
-            ApplyOutcome popupFailure
+            ApplyOutcome popupFailure,
+            boolean receiptAbsentBeforeClick
     ) {
         if (popupFailure != null) {
             return popupFailure;
         }
         DeliveryBlock block = findDeliveryBlock(targetPage);
         if (block != DeliveryBlock.NONE) {
-            hitSecurityVerify = true;
-            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "点击申请后触发智联登录或安全验证，未完成投递", block);
+            recordBlock(block);
+            return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE,
+                    block.loginExpired() ? "智联登录态已失效，请重新登录后重试" : "点击申请后触发智联安全验证，未完成投递", block);
         }
         if (checkIsLimit()) {
             return new ApplyOutcome(ApplyState.EXPLICIT_FAILURE, "智联今日投递次数已达上限", DeliveryBlock.LIMIT_REACHED);
         }
 
         // 先判目标按钮自身状态变化（支持稳定 DOM 句柄跨文案变化捕获）+ 明确的投递成功回执
-        if (popupSawSuccess || hasScopedApplySuccessReceipt(targetPage, clickedBtn, clickedHandle)) {
+        if (popupSawSuccess || (receiptAbsentBeforeClick && resumeSentReceiptMatches(targetPage, true))
+                || hasScopedApplySuccessReceipt(targetPage, clickedBtn, clickedHandle)) {
             return new ApplyOutcome(ApplyState.CONFIRMED_SUCCESS, "已确认智联申请成功");
         }
 
@@ -585,7 +628,7 @@ public class ZhiLian {
                     "a.a-job-apply-button:has-text('已申请'), a.a-job-apply-button:has-text('已投递'), " +
                     "button.collect-and-apply__btn:has-text('已申请'), button.collect-and-apply__btn:has-text('已投递'), " +
                     ".summary-plane__action--applied, " +
-                    "button:has-text('已申请'), button:has-text('已投递')"
+                    "button:text-is('已申请'), button:text-is('已投递')"
             ).first();
             return appliedBtn.count() > 0 && isVisibleSafe(appliedBtn);
         } catch (Exception ignored) {
@@ -696,9 +739,8 @@ public class ZhiLian {
                     .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
             PlaywrightUtil.sleep(2);
 
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
-                log.warn("智联导航搜索页命中登录跳转或安全验证: {}", safeUrl(page));
+            if (checkAndRecordBlock(page)) {
+                log.warn("智联导航搜索页命中{}: {}", hitLoginExpired ? "登录失效" : "安全验证", safeUrl(page));
                 return;
             }
 
@@ -706,9 +748,8 @@ public class ZhiLian {
             dismissOverlayGuides(page);
 
             boolean keywordConfirmed = confirmSearchKeyword(keyword);
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
-                log.warn("智联关键词搜索命中安全验证");
+            if (checkAndRecordBlock(page)) {
+                log.warn("智联关键词搜索命中{}", hitLoginExpired ? "登录失效" : "安全验证");
                 return;
             }
             if (!keywordConfirmed) {
@@ -720,9 +761,8 @@ public class ZhiLian {
 
             // 等待新版左右分栏卡片（.job-list-panel > .job-card）或旧版卡片（div.joblist-box__item）或空结果态
             String layoutKind = waitForSearchLayoutOrEmpty(12_000);
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
-                log.warn("智联等待岗位列表期间命中登录或安全验证: {}", safeUrl(page));
+            if (checkAndRecordBlock(page)) {
+                log.warn("智联等待岗位列表期间命中{}: {}", hitLoginExpired ? "登录失效" : "安全验证", safeUrl(page));
                 return;
             }
             if ("EMPTY".equals(layoutKind)) {
@@ -738,7 +778,7 @@ public class ZhiLian {
 
             if ("MODERN".equals(layoutKind) || landedOnModernSplit) {
                 if (isGuestMaskedSearchPage(page)) {
-                    hitSecurityVerify = true;
+                    hitLoginExpired = true;
                     log.warn("检测到智联搜索页处于未登录脱敏态（薪资隐藏为 **-** 或出现登录门禁），暂停采集以防写入脱敏脏数据");
                     sendProgress("检测到智联登录态已失效，请重新扫码登录后再采集", null, null);
                     return;
@@ -754,7 +794,7 @@ public class ZhiLian {
                     stoppedByUser = true;
                     return;
                 }
-                if (hitSecurityVerify) {
+                if (isBlocked()) {
                     return;
                 }
 
@@ -765,7 +805,7 @@ public class ZhiLian {
                         ? Integer.MAX_VALUE
                         : Math.max(0, maxScanForKeyword - scannedForKeyword);
                 int processed = collectCurrentPage(keyword, remainingBudget, effectiveAutoDeliver);
-                if (processed < 0 || hitSecurityVerify || stoppedByUser) {
+                if (processed < 0 || isBlocked() || stoppedByUser) {
                     break;
                 }
                 scannedForKeyword += processed;
@@ -775,8 +815,7 @@ public class ZhiLian {
                 }
 
                 PlaywrightUtil.sleep(2);
-                if (isSecurityOrLoginPage(page)) {
-                    hitSecurityVerify = true;
+                if (checkAndRecordBlock(page)) {
                     break;
                 }
                 if (isNextDisabled()) {
@@ -790,9 +829,8 @@ public class ZhiLian {
                     nextBtn.first().click();
                     PlaywrightUtil.sleep(2);
                     // 翻页后先检测是否被弹到登录/风控验证页，避免白等卡片超时漏记风控状态
-                    if (isSecurityOrLoginPage(page)) {
-                        hitSecurityVerify = true;
-                        log.warn("智联翻页后命中安全验证/登录重定向: {}", safeUrl(page));
+                    if (checkAndRecordBlock(page)) {
+                        log.warn("智联翻页后命中{}: {}", hitLoginExpired ? "登录失效" : "安全验证", safeUrl(page));
                         break;
                     }
                     pageNum++;
@@ -902,8 +940,7 @@ public class ZhiLian {
                 stoppedByUser = true;
                 return;
             }
-            if (hitSecurityVerify || isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
+            if (isBlocked() || checkAndRecordBlock(page)) {
                 return;
             }
 
@@ -983,7 +1020,7 @@ public class ZhiLian {
                 // 仅当双保险明确允许自动投递时，才在右侧详情面板执行投递
                 if (effectiveAutoDeliver && !ignoredOrClosed && !"已投递".equals(saved.getDeliveryStatus()) && !isLimit) {
                     tryDeliverOnModernSplitPane(saved);
-                    if (hitSecurityVerify || stoppedByUser || isLimit) {
+                    if (isBlocked() || stoppedByUser || isLimit) {
                         return;
                     }
                 }
@@ -1035,9 +1072,13 @@ public class ZhiLian {
                 domSupplementFrom = prevCardCount;
             }
 
-            if (isSecurityOrLoginPage(page) || isGuestMaskedSearchPage(page)) {
-                hitSecurityVerify = true;
-                log.warn("智联滚动加载期间触发验证或登录态失效: {}", safeUrl(page));
+            if (checkAndRecordBlock(page)) {
+                log.warn("智联滚动加载期间触发{}: {}", hitLoginExpired ? "登录态失效" : "安全验证", safeUrl(page));
+                return;
+            }
+            if (isGuestMaskedSearchPage(page)) {
+                hitLoginExpired = true;
+                log.warn("智联滚动加载期间进入未登录脱敏态: {}", safeUrl(page));
                 return;
             }
             if (!grew && newlyProcessedInPass == 0) {
@@ -1053,7 +1094,7 @@ public class ZhiLian {
         }
 
         // 仅回补少数缺失内嵌 JD 的记录
-        if (!detailCandidates.isEmpty() && !hitSecurityVerify && !stoppedByUser) {
+        if (!detailCandidates.isEmpty() && !isBlocked() && !stoppedByUser) {
             fetchDetailsWithinBudget(detailCandidates);
         }
     }
@@ -1076,7 +1117,7 @@ public class ZhiLian {
             PlaywrightUtil.sleep(1);
 
             if (shouldStop()) { stoppedByUser = true; return; }
-            if (isSecurityOrLoginPage(page)) { hitSecurityVerify = true; return; }
+            if (checkAndRecordBlock(page)) { return; }
             Locator panel = page.locator(".job-detail-panel:visible");
             if (panel.count() != 1 || !matchesModernDetail(panel, saved)) return;
             if (isAlreadyAppliedButtonVisible(panel::locator)) {
@@ -1092,10 +1133,12 @@ public class ZhiLian {
             AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
             Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailure);
             page.context().onPage(closer);
+            boolean receiptAbsentBeforeClick;
             try {
                 clickedHandle.scrollIntoViewIfNeeded(new ElementHandle.ScrollIntoViewIfNeededOptions().setTimeout(8_000));
                 if (shouldStop()) { stoppedByUser = true; return; }
                 if (!matchesModernDetail(panel, saved)) return;
+                receiptAbsentBeforeClick = resumeSentReceiptMatches(page, false);
                 if (!zhilianService.reserveDeliverAttempt(dailyCap)) {
                     isLimit = true;
                     log.info("智联自动投递尝试已达今日自定义上限 {}", dailyCap);
@@ -1108,8 +1151,9 @@ public class ZhiLian {
                 try { page.context().offPage(closer); } catch (Exception ignored) {}
             }
 
-            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailure.get());
-            if (hitSecurityVerify || isLimit || !matchesModernDetail(panel, saved)) return;
+            ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle,
+                    popupSawSuccess.get(), popupFailure.get(), receiptAbsentBeforeClick);
+            if (isBlocked() || isLimit || !matchesModernDetail(panel, saved)) return;
             if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
                 if (saved.getId() != null) zhilianService.markDeliveredById(saved.getId());
                 else if (!isBlank(saved.getJobId())) zhilianService.markDeliveredByJobId(saved.getJobId());
@@ -1403,22 +1447,18 @@ public class ZhiLian {
     private int collectCurrentPage(String keyword, int remainingBudget, boolean effectiveAutoDeliver) {
         try {
             // 先检测风控/登录页，再等待卡片渲染
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
+            if (checkAndRecordBlock(page)) {
                 return -1;
             }
             try {
                 page.waitForSelector("div.joblist-box__item",
                         new Page.WaitForSelectorOptions().setTimeout(12_000));
             } catch (Exception waitEx) {
-                if (isSecurityOrLoginPage(page)) {
-                    hitSecurityVerify = true;
-                }
+                checkAndRecordBlock(page);
                 throw waitEx;
             }
 
-            if (isSecurityOrLoginPage(page)) {
-                hitSecurityVerify = true;
+            if (checkAndRecordBlock(page)) {
                 return -1;
             }
 
@@ -1500,8 +1540,8 @@ public class ZhiLian {
             // 低风控受控详情补抓（在独立临时标签页执行）
             fetchDetailsWithinBudget(detailCandidates);
 
-            // 若详情补抓期间触发安全验证或手动停止，绝不进入当页自动投递
-            if (hitSecurityVerify || stoppedByUser) {
+            // 若详情补抓期间触发安全验证、登录失效或手动停止，绝不进入当页自动投递
+            if (isBlocked() || stoppedByUser) {
                 return -1;
             }
 
@@ -1516,8 +1556,7 @@ public class ZhiLian {
                         stoppedByUser = true;
                         return -1;
                     }
-                    if (hitSecurityVerify || isSecurityOrLoginPage(page)) {
-                        hitSecurityVerify = true;
+                    if (isBlocked() || checkAndRecordBlock(page)) {
                         return -1;
                     }
                     if ("已投递".equals(pj.deliveryStatus()) || pj.skipAutoDeliver()) {
@@ -1535,12 +1574,14 @@ public class ZhiLian {
                         AtomicReference<ApplyOutcome> popupFailure = new AtomicReference<>();
                         Consumer<Page> closer = createApplyPopupHandler(popupSawSuccess, popupFailure);
                         page.context().onPage(closer);
+                        boolean receiptAbsentBeforeClick;
                         try {
                             applyBtn.scrollIntoViewIfNeeded();
                             if (shouldStop()) {
                                 stoppedByUser = true;
                                 return -1;
                             }
+                            receiptAbsentBeforeClick = resumeSentReceiptMatches(page, false);
                             if (!zhilianService.reserveDeliverAttempt(dailyCap)) {
                                 isLimit = true;
                                 log.info("智联自动投递尝试已达今日自定义上限 {}", dailyCap);
@@ -1557,8 +1598,9 @@ public class ZhiLian {
                         }
 
                         // 与单岗共用同一三态回执判定：仅在明确确认成功时写入已投并进入漏斗
-                        ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle, popupSawSuccess.get(), popupFailure.get());
-                        if (hitSecurityVerify || isLimit) {
+                        ApplyOutcome outcome = evaluateApplyOutcome(page, applyBtn, clickedHandle,
+                                popupSawSuccess.get(), popupFailure.get(), receiptAbsentBeforeClick);
+                        if (isBlocked() || isLimit) {
                             return -1;
                         }
                         if (outcome.state() == ApplyState.CONFIRMED_SUCCESS) {
@@ -1599,7 +1641,7 @@ public class ZhiLian {
         if (roundCap <= 0 || dailyCap <= 0) return;
 
         for (ZhilianJobDataEntity job : candidates) {
-            if (shouldStop() || hitSecurityVerify) break;
+            if (shouldStop() || isBlocked()) break;
             if (detailClickedCount >= roundCap) break;
             if (job.getId() == null || job.getJobLink() == null || job.getJobLink().isBlank()) continue;
 
@@ -1614,9 +1656,8 @@ public class ZhiLian {
                         .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
                 PlaywrightUtil.sleep(2);
 
-                if (isSecurityOrLoginPage(detailPage)) {
-                    log.warn("智联详情页触发验证/登录重定向，停止本轮详情补抓与自动投递");
-                    hitSecurityVerify = true;
+                if (checkAndRecordBlock(detailPage)) {
+                    log.warn("智联详情页触发{}，停止本轮详情补抓与自动投递", hitLoginExpired ? "登录失效" : "安全验证");
                     break;
                 }
 
@@ -1624,7 +1665,7 @@ public class ZhiLian {
             } catch (Exception e) {
                 log.debug("补抓智联岗位详情失败 (id={}): {}", job.getId(), e.getMessage());
             } finally {
-                if (!updated && !hitSecurityVerify) {
+                if (!updated && !isBlocked()) {
                     try { zhilianService.touchDetailAttempted(job.getId()); } catch (Exception ignored) {}
                 }
                 if (detailPage != null) {
@@ -2137,6 +2178,26 @@ public class ZhiLian {
         return findDeliveryBlock(targetPage) != DeliveryBlock.NONE;
     }
 
+    private boolean isBlocked() {
+        return hitSecurityVerify || hitLoginExpired;
+    }
+
+    private boolean checkAndRecordBlock(Page targetPage) {
+        return recordBlock(findDeliveryBlock(targetPage));
+    }
+
+    private boolean recordBlock(DeliveryBlock block) {
+        if (block == DeliveryBlock.LOGIN_REQUIRED) {
+            hitLoginExpired = true;
+            return true;
+        }
+        if (block == DeliveryBlock.VERIFICATION_REQUIRED) {
+            hitSecurityVerify = true;
+            return true;
+        }
+        return false;
+    }
+
     private DeliveryBlock findDeliveryBlock(Page targetPage) {
         if (targetPage == null) return DeliveryBlock.NONE;
         String rawUrl = safeUrl(targetPage);
@@ -2401,7 +2462,9 @@ public class ZhiLian {
                 hitSecurityVerify,
                 isLimit,
                 stoppedByUser,
-                new ArrayList<>(newJobIds)
+                new ArrayList<>(newJobIds),
+                Map.of(),
+                hitLoginExpired
         );
     }
 

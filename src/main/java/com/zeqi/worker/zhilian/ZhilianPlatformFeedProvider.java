@@ -117,7 +117,11 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
             try {
                 Response resp = req.response();
                 if (resp != null && PlatformWebReadUtils.isAllowedHost(resp.url(), List.of(DOMAIN))) {
-                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads);
+                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads, payload -> {
+                        if (playwrightManager != null) {
+                            playwrightManager.recordConsumedPlatformApiResponse("zhilian", payload.url(), payload.body());
+                        }
+                    });
                 }
             } catch (Exception ignored) {}
         });
@@ -134,6 +138,7 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                     "探测智联自选期望时遇到安全验证，已暂停保护账号");
         }
         if (isZhilianLogin(page)) {
+            if (playwrightManager != null) playwrightManager.markLoginExpired("zhilian");
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_NOT_LOGGED_IN,
                     "智联招聘登录态已失效，请重新登录");
         }
@@ -157,6 +162,7 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                             "探测智联自选期望时遇到安全验证，已暂停保护账号");
                 }
                 if (isZhilianLogin(page)) {
+                    if (playwrightManager != null) playwrightManager.markLoginExpired("zhilian");
                     return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_NOT_LOGGED_IN,
                             "智联招聘登录态已失效，请重新登录");
                 }
@@ -197,7 +203,11 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
             try {
                 Response resp = req.response();
                 if (resp != null && PlatformFeedSnapshots.isFavoriteListUrl(resp.url(), DOMAIN)) {
-                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads);
+                    PlatformWebReadUtils.captureJsonBodySafe(resp, capturedPayloads, payload -> {
+                        if (playwrightManager != null) {
+                            playwrightManager.recordConsumedPlatformApiResponse("zhilian", payload.url(), payload.body());
+                        }
+                    });
                 }
             } catch (Exception ignored) {}
         });
@@ -215,6 +225,7 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                     "读取智联收藏列表时遇到安全验证，已暂停保护账号");
         }
         if (isZhilianLogin(page)) {
+            if (playwrightManager != null) playwrightManager.markLoginExpired("zhilian");
             return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_NOT_LOGGED_IN,
                     "智联招聘登录态已失效，请重新登录");
         }
@@ -230,6 +241,7 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                         "读取智联收藏列表时遇到安全验证，已暂停保护账号");
             }
             if (isZhilianLogin(page)) {
+                if (playwrightManager != null) playwrightManager.markLoginExpired("zhilian");
                 return FavoriteListFetchResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_NOT_LOGGED_IN,
                         "智联招聘登录态已失效，请重新登录");
             }

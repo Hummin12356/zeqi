@@ -12,6 +12,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -168,6 +169,10 @@ public final class PlatformWebReadUtils {
 
     /** 保留响应来源用于校验，日志仅输出去除查询参数的路径。 */
     public static void captureJsonBodySafe(Response resp, List<CapturedJson> bucket) {
+        captureJsonBodySafe(resp, bucket, null);
+    }
+
+    public static void captureJsonBodySafe(Response resp, List<CapturedJson> bucket, Consumer<CapturedJson> onCaptured) {
         if (resp == null || bucket.size() >= DEFAULT_MAX_CAPTURED_JSON) return;
         try {
             if (resp.status() != 200) return;
@@ -183,7 +188,11 @@ public final class PlatformWebReadUtils {
             if (body == null || body.length() > DEFAULT_MAX_JSON_CHARS) return;
             String trimmed = body.trim();
             if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return;
-            bucket.add(new CapturedJson(resp.url(), trimmed));
+            CapturedJson captured = new CapturedJson(resp.url(), trimmed);
+            bucket.add(captured);
+            if (onCaptured != null) {
+                onCaptured.accept(captured);
+            }
         } catch (Exception ignored) {}
     }
 

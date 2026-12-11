@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.1.7',
+  version: process.env.APP_VERSION || '1.1.8',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -64,6 +64,44 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.1.8',
+    date: '2026-12-11',
+    title: '浏览器内核兜底切换与一键脱敏体检、五平台按距离排序、AI 并发可调与登录会话加固',
+    summary:
+      '新增采集浏览器内核兜底切换（内置开源 Chromium 优先，支持切换本机 Chrome / Edge 与自定义路径，按内核隔离数据目录）、直连/系统代理策略、5 项一键环境体检与强脱敏诊断包导出；国内 5 平台全面支持统一常驻出发点与按距离排序，开放 AI 研判并发提速与限额自定义解锁，并系统性加固全平台登录会话持久化与智联投递回执识别。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '新增采集浏览器内核兜底切换与代理策略：默认优先使用内置开源 Chromium，遇特定站点风控或登录不稳时可在「设置 → 外观与隐私」切换本机 Chrome / Edge 或自定义 Chromium 内核，各内核独立隔离数据目录并保留登录态；同步支持「直连 / 跟随系统代理」与采集/扫码零中断的安全空闲重启',
+      },
+      {
+        category: 'feat',
+        text: '上线「一键环境与风控体检」及强脱敏诊断包：在「设置 → 关于与更新」提供 5 项本地自检（浏览器可用性、伪装指纹、网络连通、凭证状态与近期异常），异常时支持一键切换浏览器内核快速恢复，并支持先预览确认再导出白名单强脱敏 .zip 诊断包',
+      },
+      {
+        category: 'feat',
+        text: '国内五平台（Boss 直聘、智联招聘、猎聘、51job、央国企招聘）统一常驻出发点与「按距离排序」：在「求职偏好」「岗位列表」或「市场行情地图」任一处设置常驻点自动三端同步，无需地图 Key 即可四级降级测距，并按城市独立保存保护跨城隐私',
+      },
+      {
+        category: 'feat',
+        text: '放开 AI 研判限额与并发上限：AI 每日深度研判上限支持自定义或 0 不限，新增 1–32 并发可调与同公司跨平台背调去重；放开推送频控、岗位池水位闸与多 Offer 对比上限，外站采集/投递限额默认开启风控保护、经二次风险确认可按需解锁',
+      },
+      {
+        category: 'improve',
+        text: '跨行业内置技能词库扩充至 217 条：重点补齐制造/供应链/工程、外贸/物流/零售服务与财务/金融/法务词条，将内置英文别名覆盖率提升至 95% 并收窄偏泛缩写防误标（感谢 @Acfufu 贡献 PR #15）',
+      },
+      {
+        category: 'fix',
+        text: '系统性加固全 5 平台登录会话持久化与掉线判定：禁止陈旧备份凭证覆盖较新的浏览器登录态、及时回写轮换后的新凭证、明确区分「登录失效」与「需要安全验证」、超时安全探测防误判掉线，并完善退出登录与跨内核切换时的凭证清理',
+      },
+      {
+        category: 'fix',
+        text: '修复智联招聘投递返回「已向对方发送简历和打招呼语」时回执漏判导致批量投递队列暂停的问题，并自动跳过已投递岗位防止重复跟进',
+      },
+    ],
+  },
   {
     version: '1.1.7',
     date: '2026-12-09',

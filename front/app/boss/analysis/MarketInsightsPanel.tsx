@@ -2431,6 +2431,7 @@ const MarketInsightsPanel = memo(function MarketInsightsPanel({
       <BossJobMapCard
         platform={platform}
         geoMap={data?.geoMap ?? null}
+        activeLocationFilter={filters.location}
         loading={loading}
         onGeoBackfilled={() => {
           lastPayloadTextRef.current = null

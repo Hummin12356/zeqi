@@ -7,13 +7,18 @@ import com.microsoft.playwright.Response;
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
 import com.zeqi.application.service.BossService;
+import com.zeqi.worker.utils.Bot;
 import com.zeqi.worker.utils.PlaywrightUtil;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
@@ -42,6 +47,49 @@ class BossCollectionRegressionTest {
             verify(page).navigate(eq(url), any(Page.NavigateOptions.class));
             verify(page, never()).waitForSelector(anyString(), any(Page.WaitForSelectorOptions.class));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void apiExpiryDuringFooterReadStopsBeforeScrollingAndPreservesVerification(boolean onVerificationPage) {
+        String jobsUrl = "https://www.zhipin.com/web/geek/jobs";
+        String verifyUrl = "https://www.zhipin.com/web/user/safe/verify-slider";
+        AtomicReference<String> currentUrl = new AtomicReference<>(jobsUrl);
+        Page page = mock(Page.class);
+        when(page.url()).thenAnswer(call -> currentUrl.get());
+
+        List<Consumer<Response>> listeners = new ArrayList<>();
+        doAnswer(call -> {
+            listeners.add(call.getArgument(0));
+            return null;
+        }).when(page).onResponse(any());
+        Response response = mock(Response.class);
+        when(response.url()).thenReturn("https://www.zhipin.com/wapi/zpgeek/search/joblist.json");
+        when(response.status()).thenReturn(200);
+        when(response.text()).thenReturn("{\"code\":1,\"message\":\"请先登录\"}");
+
+        Locator footer = mock(Locator.class);
+        when(page.locator("div#footer, #footer")).thenReturn(footer);
+        when(footer.count()).thenAnswer(call -> {
+            listeners.forEach(listener -> listener.accept(response));
+            if (onVerificationPage) currentUrl.set(verifyUrl);
+            return 0;
+        });
+
+        Boss boss = new Boss(mock(BossService.class), null, null);
+        boss.setPage(page);
+        boss.setExecutionMode(Boss.ExecutionMode.MONITOR_SCAN);
+        try (var sleep = mockStatic(PlaywrightUtil.class); var notifications = mockStatic(Bot.class)) {
+            var stop = assertThrows(RuntimeException.class, () -> ReflectionTestUtils.invokeMethod(
+                    boss, "scanJobListSession", "fixture", jobsUrl, "", "fixture",
+                    "KEYWORD", "fixture", null, null, null));
+            assertEquals(onVerificationPage ? "SecurityVerifyPausedException" : "LoginExpiredException",
+                    stop.getClass().getSimpleName());
+        }
+        assertEquals(true, ReflectionTestUtils.getField(boss, "hitLoginExpired"));
+        assertEquals(onVerificationPage, ReflectionTestUtils.getField(boss, "hitSecurityVerify"));
+        verify(page, never()).evaluate(contains("window.scroll"));
+        verify(page, times(2)).offResponse(any());
     }
 
     @Test
