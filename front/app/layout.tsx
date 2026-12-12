@@ -5,6 +5,8 @@ import Sidebar from "./components/Sidebar";
 import ContentArea from "./components/ContentArea";
 import DesktopThemeSync from "./components/DesktopThemeSync";
 import DesktopCloseGuard from "./components/DesktopCloseGuard";
+import AutoReloadOnBuildChange from "./components/AutoReloadOnBuildChange";
+import RestoreLastRoute from "./components/RestoreLastRoute";
 import { DisclaimerProvider } from "./components/DisclaimerGate";
 import { WhaleEasterEggLayer } from "./components/WhaleThemeArt";
 import { PrivacyProvider } from "./components/PrivacyProvider";
@@ -66,6 +68,8 @@ export default function RootLayout({
                     {children}
                   </ContentArea>
                 </div>
+                <AutoReloadOnBuildChange />
+                <RestoreLastRoute />
                 <FeedbackReasonToast />
               </PrivacyProvider>
             </DisclaimerProvider>
