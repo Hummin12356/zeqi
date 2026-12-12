@@ -87,6 +87,13 @@ public class PlaywrightManager {
     // 浏览器上下文（所有平台共享，在同一个窗口中打开多个标签页）
     private BrowserContext context;
 
+    // CDP 接管模式下拉起的浏览器子进程（如 Ego Lite）。普通 launchPersistentContext
+    // 由 Playwright 自己托管进程，这里为 null；CDP 模式下必须由我们负责收尸，否则会留僵尸。
+    private Process cdpLaunchedProcess;
+
+    // CDP 接管模式下 attach 到的 Browser 对象，关闭时优先走它
+    private Browser cdpAttachedBrowser;
+
     // Boss直聘页面
     private Page bossPage;
 
@@ -886,6 +893,9 @@ public class PlaywrightManager {
     ) {
         playwright = createPlaywright();
         log.info("✓ Playwright引擎已启动 (driver: {})", describeDriver());
+        if (needsCdpAttach(candidate)) {
+            return launchAndAttachOverCdp(candidate, userDataDir, launchArgs);
+        }
         return playwright.chromium().launchPersistentContext(userDataDir,
                 new BrowserType.LaunchPersistentContextOptions()
                         .setExecutablePath(candidate.executablePath())
@@ -894,6 +904,214 @@ public class PlaywrightManager {
                         .setViewportSize(null)  // 不锁视口，用窗口实际大小
                         .setChromiumSandbox(true) // 不加 --no-sandbox：它本身就是自动化特征
                         .setArgs(launchArgs));
+    }
+
+    /**
+     * 判断是否必须走「外部拉起 + CDP 接管」。
+     *
+     * <p>Ego Lite 这类 Chromium 壳在启动时会注册自己的单实例 Mach 通道
+     * （{@code bootstrap_check_in com.citrolabs.ego.lite.ego-browser}），不接受 Playwright
+     * 默认注入的 {@code --remote-debugging-pipe}，进程虽然起来了但管道永远不通，
+     * 最终卡满 180 秒超时。对它们改成先带 {@code --remote-debugging-port} 拉起，
+     * 再用 connectOverCDP 接上已开好的窗口。</p>
+     *
+     * <p>其它浏览器（Chrome / Edge / Chromium）不受影响，仍走原生 launchPersistentContext。</p>
+     */
+    static boolean needsCdpAttach(BrowserLauncherResolver.ResolvedBrowser candidate) {
+        try {
+            Path executable = candidate.executablePath();
+            if (executable == null || executable.getFileName() == null) {
+                return false;
+            }
+            return executable.getFileName().toString().toLowerCase(Locale.ROOT).contains("ego");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private BrowserContext launchAndAttachOverCdp(
+            BrowserLauncherResolver.ResolvedBrowser candidate,
+            Path userDataDir,
+            List<String> launchArgs
+    ) {
+        // 1) 已经有一个带调试端口的 Ego Lite 在跑？直接接着用。
+        //    端口是固定的，所以重启 ZeQi 也是接回同一个窗口，不会再冒出第二个。
+        String existingEndpoint = fetchCdpWebSocketEndpoint(EGO_CDP_PORT);
+        if (existingEndpoint != null && !existingEndpoint.isBlank()) {
+            log.info("检测到已在运行的 Ego Lite（调试端口 {}），直接接管现有窗口", EGO_CDP_PORT);
+            Browser existingBrowser = playwright.chromium().connectOverCDP(existingEndpoint);
+            cdpAttachedBrowser = existingBrowser;
+            List<BrowserContext> existing = existingBrowser.contexts();
+            return existing.isEmpty() ? existingBrowser.newContext() : existing.get(0);
+        }
+
+        // 2) 没开调试端口但进程在跑（你自己手动开的），先让它退出，把 profile 和端口让出来。
+        //    共用同一份 profile 是刻意的：只保留一个浏览器身份，登录态同一份。
+        quitRunningEgoLiteQuietly();
+
+        int port = EGO_CDP_PORT;
+        List<String> command = new ArrayList<>();
+        command.add(candidate.executablePath().toString());
+        command.add("--user-data-dir=" + userDataDir.toAbsolutePath());
+        command.add("--remote-debugging-port=" + port);
+        command.add("--remote-allow-origins=*");
+        command.addAll(launchArgs);
+
+        Process process;
+        try {
+            process = new ProcessBuilder(command)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+        } catch (IOException e) {
+            throw new IllegalStateException("无法启动自定义浏览器进程：" + e.getMessage(), e);
+        }
+        cdpLaunchedProcess = process;
+        log.info("已拉起外部浏览器进程（CDP 端口 {}），等待调试接口就绪…", port);
+
+        String wsEndpoint = null;
+        long deadline = System.currentTimeMillis() + 45_000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (!process.isAlive()) {
+                int exitCode = -1;
+                try {
+                    exitCode = process.exitValue();
+                } catch (Exception ignored) {
+                }
+                killCdpProcessQuietly();
+                throw new IllegalStateException("自定义浏览器进程启动后立即退出（退出码 " + exitCode + "）");
+            }
+            wsEndpoint = fetchCdpWebSocketEndpoint(port);
+            if (wsEndpoint != null && !wsEndpoint.isBlank()) {
+                break;
+            }
+            try {
+                Thread.sleep(300L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (wsEndpoint == null || wsEndpoint.isBlank()) {
+            killCdpProcessQuietly();
+            throw new IllegalStateException("自定义浏览器的调试端口在 45 秒内未就绪，无法接管窗口");
+        }
+
+        Browser attached = playwright.chromium().connectOverCDP(wsEndpoint);
+        cdpAttachedBrowser = attached;
+        List<BrowserContext> existingContexts = attached.contexts();
+        if (!existingContexts.isEmpty()) {
+            log.info("✓ 已通过 CDP 接管自定义浏览器窗口（{} 个上下文）", existingContexts.size());
+            return existingContexts.get(0);
+        }
+        log.info("✓ 已通过 CDP 接管自定义浏览器窗口（新建上下文）");
+        return attached.newContext();
+    }
+
+    /** Ego Lite 的调试端口固定，这样重启 ZeQi 后还能接回同一个窗口。 */
+    private static final int EGO_CDP_PORT = 9333;
+
+    /**
+     * 让当前正在跑的 Ego Lite 退出，把资料目录和单实例名额让出来。
+     * 只在本机还没有可用调试端口时才调用，正常情况下不会打断你正在用的窗口。
+     */
+    private static void quitRunningEgoLiteQuietly() {
+        if (!isEgoLiteProcessRunning()) {
+            return;
+        }
+        try {
+            Process quit = new ProcessBuilder("osascript", "-e",
+                    "tell application id \"com.citrolabs.ego.lite\" to quit")
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            quit.waitFor(8, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+        }
+        for (int i = 0; i < 20; i++) {
+            if (!isEgoLiteProcessRunning()) {
+                return;
+            }
+            try {
+                Thread.sleep(300L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        try {
+            Process force = new ProcessBuilder("pkill", "-f", "ego lite.app/Contents/MacOS/ego lite")
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            force.waitFor(3, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static boolean isEgoLiteProcessRunning() {
+        try {
+            Process check = new ProcessBuilder("pgrep", "-f", "ego lite.app/Contents/MacOS/ego lite")
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            return check.waitFor(2, TimeUnit.SECONDS) && check.exitValue() == 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static int findFreeDebugPort() {
+        try (java.net.ServerSocket socket = new java.net.ServerSocket(0)) {
+            socket.setReuseAddress(true);
+            return socket.getLocalPort();
+        } catch (IOException e) {
+            throw new IllegalStateException("无法分配本地调试端口：" + e.getMessage(), e);
+        }
+    }
+
+    private static String fetchCdpWebSocketEndpoint(int port) {
+        java.net.HttpURLConnection connection = null;
+        try {
+            java.net.URL url = URI.create("http://127.0.0.1:" + port + "/json/version").toURL();
+            connection = (java.net.HttpURLConnection) url.openConnection();
+            connection.setConnectTimeout(1_000);
+            connection.setReadTimeout(2_000);
+            connection.setRequestProperty("Host", "127.0.0.1:" + port);
+            if (connection.getResponseCode() != 200) {
+                return null;
+            }
+            try (java.io.InputStream in = connection.getInputStream()) {
+                String body = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                JsonNode root = new ObjectMapper().readTree(body);
+                JsonNode ws = root == null ? null : root.get("webSocketDebuggerUrl");
+                return ws != null && !ws.isNull() ? ws.asText() : null;
+            }
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (connection != null) {
+                connection.disconnect();
+            }
+        }
+    }
+
+    private void killCdpProcessQuietly() {
+        Process process = cdpLaunchedProcess;
+        cdpLaunchedProcess = null;
+        cdpAttachedBrowser = null;
+        if (process == null) {
+            return;
+        }
+        try {
+            if (process.isAlive()) {
+                process.destroy();
+                if (!process.waitFor(3, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                }
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     private void attachContextCloseHandler(BrowserContext launched) {
@@ -982,7 +1200,23 @@ public class PlaywrightManager {
         int closedCount = 0;
         for (Page startup : new ArrayList<>(startupBlankPages)) {
             try {
-                if (!startup.isClosed()) {
+                if (startup.isClosed()) {
+                    continue;
+                }
+                // 共用同一份资料目录后，这里可能混着你自己本来就开着的标签，
+                // 只关真正的空白页，绝不关你的页面。
+                String url = "";
+                try {
+                    url = startup.url() == null ? "" : startup.url();
+                } catch (Exception ignored) {
+                }
+                boolean blank = url.isBlank()
+                        || "about:blank".equals(url)
+                        || url.startsWith("chrome://newtab")
+                        || url.startsWith("chrome://welcome")
+                        || url.startsWith("chrome://whats-new")
+                        || url.startsWith("ego://");
+                if (blank) {
                     startup.close();
                     closedCount++;
                 }
@@ -998,11 +1232,16 @@ public class PlaywrightManager {
 
     private void resetDeadBrowserStateOnPlaywrightThread() {
         try {
-            if (context != null) {
+            // CDP 接管模式下这个浏览器就是你日常在用的那个窗口，只断开连接，不关它，
+            // 免得"择栖重启/退出"变成顺手把你的浏览器也关掉。
+            if (context != null && cdpAttachedBrowser == null) {
                 context.close();
             }
         } catch (Exception ignored) {
         }
+        // 不杀 CDP 进程：它现在是你的浏览器，留给下一次启动直接接着用
+        cdpLaunchedProcess = null;
+        cdpAttachedBrowser = null;
         try {
             if (playwright != null) {
                 playwright.close();
@@ -2736,6 +2975,9 @@ public class PlaywrightManager {
                     log.debug("打开原页前补注 {} Cookie 失败（继续打开）: {}", targetPlatform, e.getMessage());
                 }
             }
+            if (activateExistingTab(url)) {
+                return new OpenUrlResult(true, targetPlatform, "CONTROLLED_TAB", "已在受控浏览器切换到该职位原页");
+            }
             if (openViaRunningBrowserProcess(url)) {
                 return new OpenUrlResult(true, targetPlatform, "CONTROLLED_HANDOFF", "已在受控浏览器新标签页打开职位原页");
             }
@@ -2756,6 +2998,34 @@ public class PlaywrightManager {
             openNewTabOnPlaywrightThread(url);
         });
         return new OpenUrlResult(true, targetPlatform, "CONTROLLED_LAUNCHED", "已拉起受控浏览器并打开职位原页");
+    }
+
+    /**
+     * 已经开着同一页就切过去，不再新开。
+     * 共用你自己的浏览器后，反复点「看公告」否则会堆一屏重复标签。
+     */
+    private boolean activateExistingTab(String url) {
+        if (context == null || browserClosed) {
+            return false;
+        }
+        try {
+            String target = stripUrlQuery(url);
+            if (target == null || target.isBlank()) {
+                return false;
+            }
+            for (Page page : context.pages()) {
+                if (page.isClosed()) {
+                    continue;
+                }
+                String current = stripUrlQuery(page.url());
+                if (current != null && current.equals(target)) {
+                    page.bringToFront();
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     private boolean openViaRunningBrowserProcess(String url) {
@@ -2798,6 +3068,9 @@ public class PlaywrightManager {
     private void openNewTabOnPlaywrightThread(String url) {
         if (context == null || browserClosed) {
             throw new IllegalStateException("受控浏览器上下文不可用");
+        }
+        if (activateExistingTab(url)) {
+            return;
         }
         Page tab = context.newPage();
         tab.setDefaultTimeout(DEFAULT_TIMEOUT);
@@ -4051,7 +4324,7 @@ public class PlaywrightManager {
                     closeQuietly(blank, "启动空白页");
                 }
                 startupBlankPages.clear();
-                if (context != null) {
+                if (context != null && cdpAttachedBrowser == null) {
                     try {
                         context.close();
                         log.info("共享BrowserContext已关闭，抓岗浏览器已退出");
@@ -4059,6 +4332,9 @@ public class PlaywrightManager {
                         log.debug("关闭BrowserContext异常（忽略）: {}", e.getMessage());
                     }
                 }
+                // CDP 接管模式下浏览器是你日常用的窗口，退出择栖不关它
+                cdpLaunchedProcess = null;
+                cdpAttachedBrowser = null;
                 if (playwright != null) {
                     try {
                         playwright.close();

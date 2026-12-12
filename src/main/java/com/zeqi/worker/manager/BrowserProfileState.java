@@ -34,6 +34,15 @@ final class BrowserProfileState {
 
     static Path profileDirectory(ZeQiRuntimeProperties runtime, ResolvedBrowser browser, boolean claimLegacy)
             throws IOException {
+        // 本机自用改造：Ego Lite 直接用它自己的默认资料目录。
+        // 目的是"只保留一个浏览器身份"——择栖和你日常用的是同一个窗口、同一份登录态，
+        // 不再另开一份 ZeQi 专属 profile（否则会出现两个 Ego Lite 窗口）。
+        Path egoHome = resolveEgoLiteHome();
+        if (egoHome != null && isEgoLite(browser)) {
+            Files.createDirectories(egoHome);
+            return egoHome;
+        }
+
         Path legacy = runtime.resolveBrowserDataDir();
         String engine = browser.profileDirName();
         boolean bundled = "browser-data".equals(engine);
@@ -102,5 +111,27 @@ final class BrowserProfileState {
             return new LinkedHashMap<>();
         }
         return JSON.readValue(file.toFile(), TIMESTAMPS);
+    }
+
+    /** 可执行文件名里带 ego 的，按 Ego Lite 处理。 */
+    private static boolean isEgoLite(ResolvedBrowser browser) {
+        try {
+            Path executable = browser.executablePath();
+            if (executable == null || executable.getFileName() == null) {
+                return false;
+            }
+            return executable.getFileName().toString().toLowerCase(java.util.Locale.ROOT).contains("ego");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Ego Lite 自己的默认资料目录（macOS）。 */
+    private static Path resolveEgoLiteHome() {
+        String home = System.getProperty("user.home");
+        if (home == null || home.isBlank()) {
+            return null;
+        }
+        return Path.of(home, "Library", "Application Support", "Citro Labs", "ego lite");
     }
 }

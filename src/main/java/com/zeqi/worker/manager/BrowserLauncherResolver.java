@@ -181,7 +181,9 @@ public final class BrowserLauncherResolver {
             "microsoft edge beta",
             "chromium",
             "brave browser",
-            "vivaldi"
+            "vivaldi",
+            // 本机自用扩展：Ego Lite 是 Chromium 内核壳，需要配合 CDP 接管方式启动
+            "ego lite"
     );
 
     private static final Set<String> ALLOWED_LINUX_EXECUTABLES = Set.of(
@@ -421,7 +423,8 @@ public final class BrowserLauncherResolver {
                 "Microsoft Edge Beta",
                 "Chromium",
                 "Brave Browser",
-                "Vivaldi"
+                "Vivaldi",
+                "ego lite"
         );
         for (String candidate : knownMacBinaries) {
             Path bin = macOsDir.resolve(candidate);
